@@ -1,0 +1,515 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import {
+  AlertCircle,
+  CheckCircle2,
+  Clock,
+  Eye,
+  EyeOff,
+  HardDrive,
+  KeyRound,
+  Loader2,
+  Lock,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  X,
+} from "lucide-react";
+import { api, formatBytes } from "@/lib/api";
+import type { ApiKeysStatus, ApiProviderId, StorageStatus } from "@/lib/types";
+
+const PROVIDERS: {
+  id: ApiProviderId;
+  title: string;
+  subtitle: string;
+  keyPlaceholder: string;
+}[] = [
+  {
+    id: "gemini",
+    title: "Gemini API (الأفضل للعربي)",
+    subtitle: "استخراج فائق الدقة مع توفير التوكن وتجميع 2–4 صفحات",
+    keyPlaceholder: "AIza... أو AQ.Ab8R...",
+  },
+  {
+    id: "google_vision",
+    title: "Google Cloud Vision",
+    subtitle: "سحابي سريع بصناديق كلمات دقيقة للعربية والإنجليزية",
+    keyPlaceholder: "AIza...",
+  },
+  {
+    id: "azure_read",
+    title: "Azure Document Intelligence",
+    subtitle: "خدمة Azure Read للمستندات العربية والجداول",
+    keyPlaceholder: "مفتاح الاشتراك من Azure Portal",
+  },
+];
+
+export function ApiKeysModal({
+  open,
+  onClose,
+  onUpdated,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onUpdated?: () => void;
+}) {
+  const [status, setStatus] = useState<ApiKeysStatus | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [activeTab, setActiveTab] = useState<ApiProviderId>("gemini");
+
+  // Form inputs (never prefilled with raw keys — backend never sends raw keys!)
+  const [apiKeyInput, setApiKeyInput] = useState("");
+  const [showKey, setShowKey] = useState(false);
+  const [geminiModel, setGeminiModel] = useState("gemini-3.5-flash-lite");
+  const [azureEndpoint, setAzureEndpoint] = useState("");
+  const [verifyBeforeSave, setVerifyBeforeSave] = useState(true);
+
+  const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const loadStatus = useCallback(async () => {
+    setLoading(true);
+    try {
+      const data = await api.getApiKeys();
+      setStatus(data);
+      if (data.providers.gemini?.model) setGeminiModel(data.providers.gemini.model);
+      if (data.providers.azure_read?.endpoint) setAzureEndpoint(data.providers.azure_read.endpoint);
+    } catch (e) {
+      setFeedback({ ok: false, text: e instanceof Error ? e.message : "تعذّر تحميل حالة المفاتيح" });
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (open) {
+      setFeedback(null);
+      setApiKeyInput("");
+      setShowKey(false);
+      loadStatus();
+    }
+  }, [open, loadStatus]);
+
+  const switchTab = (tab: ApiProviderId) => {
+    setActiveTab(tab);
+    setApiKeyInput("");
+    setShowKey(false);
+    setFeedback(null);
+  };
+
+  if (!open) return null;
+
+  const curProvider = status?.providers[activeTab];
+  const curMeta = PROVIDERS.find((p) => p.id === activeTab)!;
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    const trimmedKey = apiKeyInput.trim();
+    if (activeTab === "gemini" && !trimmedKey && geminiModel === curProvider?.model) {
+      setFeedback({ ok: false, text: "أدخل مفتاح API جديداً أو غيّر النموذج للحفظ." });
+      return;
+    }
+    if (activeTab === "google_vision" && !trimmedKey) {
+      setFeedback({ ok: false, text: "يرجى لصق مفتاح Google Cloud Vision." });
+      return;
+    }
+    if (activeTab === "azure_read" && !azureEndpoint.trim()) {
+      setFeedback({ ok: false, text: "يرجى إدخال رابط Azure Endpoint (يبدأ بـ https://)." });
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const updated = await api.saveApiKey(activeTab, {
+        api_key: trimmedKey || undefined,
+        model: activeTab === "gemini" ? geminiModel : undefined,
+        endpoint: activeTab === "azure_read" ? azureEndpoint.trim() : undefined,
+        verify: verifyBeforeSave && Boolean(trimmedKey),
+      });
+      setStatus(updated);
+      setApiKeyInput("");
+      setShowKey(false);
+      setFeedback({
+        ok: true,
+        text: trimmedKey
+          ? "تم تشفير المفتاح وحفظه بأمان وتفعيله فوراً دون إعادة تشغيل."
+          : "تم حفظ إعدادات النموذج بنجاح.",
+      });
+      onUpdated?.();
+    } catch (err) {
+      setFeedback({ ok: false, text: err instanceof Error ? err.message : "فشل حفظ المفتاح" });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleTest = async () => {
+    setFeedback(null);
+    setTesting(true);
+    try {
+      const res = await api.testApiKey(activeTab, {
+        api_key: apiKeyInput.trim() || undefined,
+        model: activeTab === "gemini" ? geminiModel : undefined,
+        endpoint: activeTab === "azure_read" ? azureEndpoint.trim() : undefined,
+      });
+      setFeedback({ ok: res.ok, text: res.message });
+    } catch (err) {
+      setFeedback({ ok: false, text: err instanceof Error ? err.message : "فشل اختبار الاتصال" });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    setFeedback(null);
+    setDeleting(true);
+    try {
+      const updated = await api.deleteApiKey(activeTab);
+      setStatus(updated);
+      setApiKeyInput("");
+      const stillEnv = updated.providers[activeTab]?.source === "env";
+      setFeedback({
+        ok: true,
+        text: stillEnv
+          ? "تم حذف المفتاح المحفوظ من الواجهة (لا يزال مفتاح ملف .env الاحتياطي مفعّلاً)."
+          : "تم حذف المفتاح المشفّر نهائياً.",
+      });
+      onUpdated?.();
+    } catch (err) {
+      setFeedback({ ok: false, text: err instanceof Error ? err.message : "تعذّر حذف المفتاح" });
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 p-0 backdrop-blur-xs sm:items-center sm:p-4"
+      onClick={onClose}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-t-3xl bg-white p-6 shadow-2xl sm:rounded-3xl animate-fade-up"
+      >
+        {/* Header */}
+        <div className="mb-4 flex items-start justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#ebfbf7] text-[#158d75]">
+              <KeyRound className="h-5 w-5" />
+            </span>
+            <div>
+              <h2 className="text-lg font-bold text-[#14171f]">إدارة مفاتيح API بأمان</h2>
+              <p className="text-xs text-gray-500">
+                أضف مفتاحك السحابي مباشرة من الواجهة دون تعديل ملفات الخادم
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-full p-2 text-gray-400 hover:bg-gray-100"
+            aria-label="إغلاق"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        {/* Security Assurance Banner */}
+        <div className="mb-4 flex items-start gap-2.5 rounded-2xl border border-emerald-200/80 bg-emerald-50/70 p-3 text-[11px] text-emerald-900">
+          <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+          <div>
+            <span className="font-bold">تخزين مشفّر محلياً (Fernet AES + HMAC):</span> يُحفظ المفتاح
+            مشفّراً في قاعدة البيانات ولا يُعاد إرساله للمتصفح بصيغته الأصلية مطلقاً ولا يُخزَّن في
+            ذاكرة المتصفح (`localStorage`).
+          </div>
+        </div>
+
+        {/* Provider Tabs */}
+        <div className="mb-4 grid grid-cols-3 gap-1.5 rounded-2xl bg-gray-100 p-1">
+          {PROVIDERS.map((p) => {
+            const pStat = status?.providers[p.id];
+            const active = activeTab === p.id;
+            return (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => switchTab(p.id)}
+                className={`flex flex-col items-center justify-center rounded-xl px-2 py-2 text-[11px] font-bold transition ${
+                  active ? "bg-white text-[#14171f] shadow-xs" : "text-gray-500 hover:text-gray-800"
+                }`}
+              >
+                <span className="flex items-center gap-1">
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      pStat?.configured ? "bg-emerald-500" : "bg-gray-300"
+                    }`}
+                  />
+                  <span>{p.id === "gemini" ? "Gemini" : p.id === "google_vision" ? "Vision" : "Azure"}</span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {loading && !status ? (
+          <div className="flex items-center justify-center py-10">
+            <Loader2 className="h-6 w-6 animate-spin text-[#23c2a2]" />
+          </div>
+        ) : (
+          <form onSubmit={handleSave} className="space-y-4">
+            {/* Current Status Box */}
+            <div className="rounded-2xl border border-gray-200 bg-gray-50/70 p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-sm font-bold text-[#14171f]">{curMeta.title}</div>
+                  <div className="text-[11px] text-gray-500">{curMeta.subtitle}</div>
+                </div>
+                <span
+                  className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
+                    curProvider?.configured
+                      ? "bg-emerald-100 text-emerald-800"
+                      : "bg-gray-200 text-gray-600"
+                  }`}
+                >
+                  {curProvider?.source === "saved"
+                    ? "محفوظ ومشفّر"
+                    : curProvider?.source === "env"
+                      ? "مفعّل من .env"
+                      : "غير مفعّل"}
+                </span>
+              </div>
+
+              {curProvider?.configured && curProvider.masked_key && (
+                <div className="mt-2.5 flex items-center justify-between rounded-xl bg-white px-3 py-2 text-xs border border-gray-100">
+                  <span className="flex items-center gap-1.5 text-gray-500">
+                    <Lock className="h-3.5 w-3.5 text-[#1cad90]" />
+                    <span>المفتاح الحالي:</span>
+                  </span>
+                  <code dir="ltr" className="font-mono font-bold text-[#14171f]">
+                    {curProvider.masked_key}
+                  </code>
+                </div>
+              )}
+            </div>
+
+            {/* Azure Endpoint Input */}
+            {activeTab === "azure_read" && (
+              <div>
+                <label className="mb-1.5 block text-xs font-bold text-gray-700">
+                  رابط Azure Endpoint
+                </label>
+                <input
+                  type="url"
+                  dir="ltr"
+                  value={azureEndpoint}
+                  onChange={(e) => setAzureEndpoint(e.target.value)}
+                  placeholder="https://your-resource.cognitiveservices.azure.com"
+                  className="w-full rounded-xl border border-gray-200 bg-white px-3.5 py-2.5 text-xs font-mono focus:border-[#23c2a2] focus:outline-none"
+                />
+              </div>
+            )}
+
+            {/* Secret API Key Input */}
+            <div>
+              <label className="mb-1.5 block text-xs font-bold text-gray-700">
+                {curProvider?.configured ? "تحديث مفتاح API (اتركه فارغاً للإبقاء على الحالي)" : "أدخل مفتاح API"}
+              </label>
+              <div className="relative">
+                <input
+                  type={showKey ? "text" : "password"}
+                  dir="ltr"
+                  autoComplete="new-password"
+                  spellCheck={false}
+                  value={apiKeyInput}
+                  onChange={(e) => setApiKeyInput(e.target.value)}
+                  placeholder={curMeta.keyPlaceholder}
+                  className="w-full rounded-xl border border-gray-200 bg-white py-2.5 pl-10 pr-3.5 text-xs font-mono focus:border-[#23c2a2] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowKey((v) => !v)}
+                  title={showKey ? "إخفاء المفتاح" : "إظهار المفتاح مؤقتاً"}
+                  className="absolute left-2.5 top-2 rounded-lg p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-700"
+                >
+                  {showKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
+            </div>
+
+            {/* Gemini Model Picker */}
+            {activeTab === "gemini" && (
+              <div>
+                <label className="mb-1.5 flex items-center gap-1.5 text-xs font-bold text-gray-700">
+                  <Sparkles className="h-3.5 w-3.5 text-[#1cad90]" />
+                  <span>نموذج Gemini المستخدم</span>
+                </label>
+                <select
+                  value={geminiModel}
+                  onChange={(e) => setGeminiModel(e.target.value)}
+                  className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-xs font-semibold text-[#14171f] focus:border-[#23c2a2] focus:outline-none"
+                >
+                  {(status?.gemini_models || []).map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {/* Verify Toggle */}
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-gray-600">
+              <input
+                type="checkbox"
+                checked={verifyBeforeSave}
+                onChange={(e) => setVerifyBeforeSave(e.target.checked)}
+                className="h-4 w-4 rounded border-gray-300 accent-[#23c2a2]"
+              />
+              <span>اختبار صلاحية المفتاح تلقائياً قبل الحفظ (دون استهلاك توكن)</span>
+            </label>
+
+            {/* Feedback Banner */}
+            {feedback && (
+              <div
+                className={`flex items-start gap-2 rounded-2xl p-3 text-xs font-semibold ${
+                  feedback.ok ? "bg-emerald-50 text-emerald-800" : "bg-rose-50 text-rose-700"
+                }`}
+              >
+                {feedback.ok ? (
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+                ) : (
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
+                )}
+                <span>{feedback.text}</span>
+              </div>
+            )}
+
+            {/* Actions */}
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="submit"
+                disabled={saving}
+                className="btn-primary flex-1 !py-2.5 text-xs"
+              >
+                {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Lock className="h-4 w-4" />}
+                <span>حفظ وتشفير بأمان</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={testing || (!apiKeyInput.trim() && !curProvider?.configured)}
+                onClick={handleTest}
+                className="btn-ghost !py-2.5 text-xs disabled:opacity-45"
+              >
+                {testing ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4 text-[#1cad90]" />}
+                <span>اختبار</span>
+              </button>
+
+              {curProvider?.source === "saved" && (
+                <button
+                  type="button"
+                  disabled={deleting}
+                  onClick={handleDelete}
+                  title="حذف المفتاح المحفوظ"
+                  className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs font-bold text-rose-600 hover:bg-rose-100 disabled:opacity-45"
+                >
+                  {deleting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
+                </button>
+              )}
+            </div>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** Compact 48-hour automatic retention & storage card for the Settings sheet */
+export function RetentionStorageCard({
+  onCleaned,
+}: {
+  onCleaned?: () => void;
+}) {
+  const [info, setInfo] = useState<StorageStatus | null>(null);
+  const [cleaning, setCleaning] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      setInfo(await api.getStorageStatus());
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    refresh();
+  }, [refresh]);
+
+  const runClean = async () => {
+    setCleaning(true);
+    setNote(null);
+    try {
+      const res = await api.cleanupStorage();
+      setInfo(res.status);
+      if (res.deleted_documents + res.deleted_uploads + res.deleted_orphans > 0) {
+        setNote(`تم تنظيف ${res.deleted_documents} مستند وتحرير ${formatBytes(res.freed_bytes)}`);
+        onCleaned?.();
+      } else {
+        setNote("لا توجد ملفات منتهية الصلاحية حالياً");
+      }
+    } catch {
+      setNote("تعذّر تشغيل التنظيف الآن");
+    } finally {
+      setCleaning(false);
+    }
+  };
+
+  const hours = info?.retention_hours ?? 48;
+
+  return (
+    <div className="rounded-2xl border border-amber-200/80 bg-amber-50/50 p-3.5">
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex items-start gap-2.5">
+          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-700">
+            <Clock className="h-4 w-4" />
+          </span>
+          <div>
+            <div className="text-xs font-bold text-[#14171f]">
+              حذف تلقائي بعد يومين ({hours} ساعة) لتوفير المساحة
+            </div>
+            <div className="mt-0.5 text-[11px] text-gray-600">
+              تُحذف ملفات PDF والصور المؤقتة تلقائياً بعد مرور يومين من رفعها.
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-amber-200/60 pt-2.5 text-[11px]">
+        <span className="inline-flex items-center gap-1.5 font-semibold text-gray-700">
+          <HardDrive className="h-3.5 w-3.5 text-amber-700" />
+          <span>
+            المساحة المستخدمة:{" "}
+            <strong className="tabular-nums">{info ? formatBytes(info.total_bytes) : "..."}</strong>
+            {info ? ` (${info.document_count} ملف)` : ""}
+          </span>
+        </span>
+        <button
+          type="button"
+          disabled={cleaning}
+          onClick={runClean}
+          className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-bold text-amber-800 hover:bg-amber-100/70 disabled:opacity-50"
+        >
+          {cleaning ? <Loader2 className="h-3 w-3 animate-spin" /> : <Trash2 className="h-3 w-3" />}
+          <span>تنظيف المنتهي الآن</span>
+        </button>
+      </div>
+
+      {note && <div className="mt-2 text-[11px] font-semibold text-amber-800">{note}</div>}
+    </div>
+  );
+}

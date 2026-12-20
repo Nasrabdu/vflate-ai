@@ -1,0 +1,126 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: var(--font-arabic), "Segoe UI", Tahoma, Arial, sans-serif;
+  --color-brand-50: #ebfbf7;
+  --color-brand-100: #cef6ec;
+  --color-brand-200: #9feddb;
+  --color-brand-500: #23c2a2;
+  --color-brand-600: #1cad90;
+  --color-brand-700: #158d75;
+  --color-vflat: #23c2a2;
+  --color-vflat-dark: #1aa88b;
+  --color-vflat-coral: #f06449;
+  --color-ink: #14171f;
+}
+
+:root {
+  --bg: #ffffff;
+  --surface-muted: #f5f6f8;
+  --border: #e5e7eb;
+  --text: #14171f;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  color: var(--text);
+  background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+}
+
+.card {
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 1rem;
+  box-shadow: 0 2px 10px -4px rgba(15, 23, 42, 0.08);
+}
+
+/* vFlat A4 paper container shadow */
+.vflat-page-card {
+  background: #ffffff;
+  border: 1px solid #e4e6eb;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.06);
+  transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
+}
+.vflat-page-card:hover {
+  border-color: #23c2a2;
+  box-shadow: 0 8px 22px -8px rgba(15, 23, 42, 0.16);
+  transform: translateY(-2px);
+}
+
+.btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  border-radius: 9999px;
+  padding: 0.75rem 1.5rem;
+  font-weight: 700;
+  color: #fff;
+  background: #23c2a2;
+  box-shadow: 0 8px 20px -6px rgba(35, 194, 162, 0.55);
+  transition: transform 0.15s ease, background 0.15s ease, opacity 0.15s ease;
+}
+.btn-primary:hover:not(:disabled) {
+  background: #1aa88b;
+  transform: translateY(-1px);
+}
+.btn-primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+
+.btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  border-radius: 9999px;
+  padding: 0.55rem 1.1rem;
+  font-weight: 600;
+  font-size: 0.85rem;
+  color: #1f2937;
+  background: #fff;
+  border: 1px solid var(--border);
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.btn-ghost:hover {
+  background: #ebfbf7;
+  border-color: #9feddb;
+}
+
+@keyframes fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.animate-fade-up {
+  animation: fade-up 0.3s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #d1d5db;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #9ca3af;
+}

@@ -1,0 +1,263 @@
+import type {
+  ApiKeysStatus,
+  ApiProviderId,
+  DocumentOut,
+  EnginesResponse,
+  ExportOut,
+  OcrEngineId,
+  PageDetail,
+  PageOut,
+  ProcessingSettings,
+  SearchResponse,
+  StorageCleanupResult,
+  StorageStatus,
+  TokenUsageSummary,
+} from "./types";
+
+export const API_BASE =
+  (typeof window !== "undefined" && process.env.NEXT_PUBLIC_API_BASE) ||
+  "http://127.0.0.1:8000";
+
+async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    headers: {
+      ...(init?.body && !(init.body instanceof Blob) ? { "Content-Type": "application/json" } : {}),
+      ...(init?.headers || {}),
+    },
+  });
+  if (!res.ok) {
+    let msg = `خطأ في الخادم (${res.status})`;
+    try {
+      const data = await res.json();
+      if (typeof data?.detail === "string") msg = data.detail;
+      else if (data?.detail) msg = JSON.stringify(data.detail);
+    } catch {
+      // ignore non-json error body
+    }
+    throw new Error(msg);
+  }
+  return res.json() as Promise<T>;
+}
+
+export function pageImageUrl(
+  pageId: string,
+  kind: "thumb" | "clean_thumb" | "orig" | "clean",
+  bust?: string | number
+): string {
+  const q = bust ? `?v=${bust}` : "";
+  return `${API_BASE}/api/v1/pages/${pageId}/image/${kind}${q}`;
+}
+
+export function documentCoverUrl(docId: string, bust?: string | number): string {
+  const q = bust ? `?v=${bust}` : "";
+  return `${API_BASE}/api/v1/documents/${docId}/cover${q}`;
+}
+
+export function documentDownloadUrl(docId: string): string {
+  return `${API_BASE}/api/v1/documents/${docId}/download`;
+}
+
+export function exportDownloadUrl(exportId: string): string {
+  return `${API_BASE}/api/v1/exports/${exportId}/download`;
+}
+
+export function eventsStreamUrl(docId: string): string {
+  return `${API_BASE}/api/v1/documents/${docId}/events`;
+}
+
+export const api = {
+  getEngines: () => req<EnginesResponse>("/api/v1/engines"),
+  listDocuments: () => req<DocumentOut[]>("/api/v1/documents"),
+  getDocument: (id: string) => req<DocumentOut>(`/api/v1/documents/${id}`),
+  createDocument: (upload_id: string, title: string, settings: ProcessingSettings) =>
+    req<DocumentOut>("/api/v1/documents", {
+      method: "POST",
+      body: JSON.stringify({ upload_id, title, settings }),
+    }),
+  renameDocument: (id: string, title: string) =>
+    req<DocumentOut>(`/api/v1/documents/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title }),
+    }),
+  runDocumentOcr: (
+    id: string,
+    body: {
+      ocr_engine?: OcrEngineId;
+      scope?: "unrecognized" | "all" | "selected";
+      page_ids?: string[];
+      re_enhance?: boolean;
+      preset?: "book" | "flat" | "photo";
+      token_saver?: boolean;
+      text_only?: boolean;
+      ocr_batch_size?: number;
+    }
+  ) =>
+    req<DocumentOut>(`/api/v1/documents/${id}/run-ocr`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  pauseDocument: (id: string) => req<DocumentOut>(`/api/v1/documents/${id}/pause`, { method: "POST" }),
+  resumeDocument: (id: string) => req<DocumentOut>(`/api/v1/documents/${id}/resume`, { method: "POST" }),
+  cancelDocument: (id: string) => req<DocumentOut>(`/api/v1/documents/${id}/cancel`, { method: "POST" }),
+  retryFailed: (id: string) => req<DocumentOut>(`/api/v1/documents/${id}/retry-failed`, { method: "POST" }),
+  rebuildDocument: (id: string) => req<DocumentOut>(`/api/v1/documents/${id}/rebuild`, { method: "POST" }),
+  deleteDocument: (id: string) => req<{ deleted: boolean }>(`/api/v1/documents/${id}`, { method: "DELETE" }),
+
+  listPages: (docId: string, status?: string) => {
+    const q = new URLSearchParams({ limit: "1000" });
+    if (status && status !== "all") q.set("status", status);
+    return req<PageOut[]>(`/api/v1/documents/${docId}/pages?${q.toString()}`);
+  },
+  getPageDetail: (pageId: string) => req<PageDetail>(`/api/v1/pages/${pageId}`),
+  patchPage: (pageId: string, body: { rotation?: number; raw_text?: string; deleted?: boolean }) =>
+    req<PageOut>(`/api/v1/pages/${pageId}`, { method: "PATCH", body: JSON.stringify(body) }),
+  reprocessPage: (pageId: string, overrides: Record<string, unknown>) =>
+    req<PageOut>(`/api/v1/pages/${pageId}/reprocess`, { method: "POST", body: JSON.stringify({ overrides }) }),
+  batchPages: (docId: string, page_ids: string[], action: "delete" | "rotate_cw") =>
+    req<{ updated: number }>(`/api/v1/documents/${docId}/pages/batch`, {
+      method: "POST",
+      body: JSON.stringify({ page_ids, action }),
+    }),
+
+  searchDocument: (docId: string, q: string) =>
+    req<SearchResponse>(`/api/v1/documents/${docId}/search?q=${encodeURIComponent(q)}`),
+
+  listExports: (docId: string) => req<ExportOut[]>(`/api/v1/documents/${docId}/exports`),
+  createExport: (docId: string, format: ExportOut["format"], quality: "small" | "balanced" | "high" = "balanced") =>
+    req<ExportOut>(`/api/v1/documents/${docId}/exports`, {
+      method: "POST",
+      body: JSON.stringify({ format, quality }),
+    }),
+
+  getUsage: (documentId?: string, limit = 30) => {
+    const q = new URLSearchParams({ limit: String(limit) });
+    if (documentId) q.set("document_id", documentId);
+    return req<TokenUsageSummary>(`/api/v1/usage?${q.toString()}`);
+  },
+  updateTokenBudget: (budget: number) =>
+    req<TokenUsageSummary>("/api/v1/usage/budget", {
+      method: "PATCH",
+      body: JSON.stringify({ budget }),
+    }),
+  resetTokenUsage: () => req<TokenUsageSummary>("/api/v1/usage/reset", { method: "POST" }),
+
+  getApiKeys: () => req<ApiKeysStatus>("/api/v1/api-keys"),
+  saveApiKey: (
+    provider: ApiProviderId,
+    body: { api_key?: string; model?: string; endpoint?: string; verify?: boolean }
+  ) =>
+    req<ApiKeysStatus>(`/api/v1/api-keys/${provider}`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  testApiKey: (
+    provider: ApiProviderId,
+    body?: { api_key?: string; model?: string; endpoint?: string }
+  ) =>
+    req<{ ok: boolean; message: string; model?: string }>(`/api/v1/api-keys/${provider}/test`, {
+      method: "POST",
+      body: JSON.stringify(body || {}),
+    }),
+  deleteApiKey: (provider: ApiProviderId) =>
+    req<ApiKeysStatus>(`/api/v1/api-keys/${provider}`, { method: "DELETE" }),
+
+  getStorageStatus: () => req<StorageStatus>("/api/v1/storage/status"),
+  cleanupStorage: () => req<StorageCleanupResult>("/api/v1/storage/cleanup", { method: "POST" }),
+};
+
+/**
+ * Resumable chunked PDF upload (handles up to 1 GB / 1,000 pages cleanly with per-chunk retries).
+ */
+export async function uploadPdfChunked(
+  file: File,
+  onProgress?: (pct: number, uploadedBytes: number, totalBytes: number) => void,
+  signal?: AbortSignal
+): Promise<{ upload_id: string; page_count: number }> {
+  const init = await req<{ upload_id: string; chunk_size: number; total_chunks: number }>("/api/v1/uploads/init", {
+    method: "POST",
+    body: JSON.stringify({ filename: file.name, size_bytes: file.size }),
+    signal,
+  });
+
+  let uploaded = 0;
+  for (let i = 0; i < init.total_chunks; i++) {
+    if (signal?.aborted) throw new Error("تم إلغاء الرفع");
+    const start = i * init.chunk_size;
+    const end = Math.min(file.size, start + init.chunk_size);
+    const slice = file.slice(start, end);
+
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await fetch(`${API_BASE}/api/v1/uploads/${init.upload_id}/chunks/${i}`, {
+          method: "PUT",
+          body: slice,
+          signal,
+        });
+        if (!res.ok) {
+          const j = await res.json().catch(() => ({}));
+          throw new Error(j?.detail || `فشل رفع الجزء ${i + 1}`);
+        }
+        lastErr = null;
+        break;
+      } catch (e) {
+        lastErr = e;
+        if (signal?.aborted) throw e;
+        await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+      }
+    }
+    if (lastErr) throw lastErr;
+
+    uploaded = end;
+    onProgress?.(Math.min(99, Math.round((uploaded / file.size) * 100)), uploaded, file.size);
+  }
+
+  const done = await req<{ upload_id: string; page_count: number }>(
+    `/api/v1/uploads/${init.upload_id}/complete`,
+    { method: "POST", signal }
+  );
+  onProgress?.(100, file.size, file.size);
+  return done;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!bytes) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let i = 0;
+  let v = bytes;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+export function formatEta(seconds: number | null): string {
+  if (seconds === null || seconds < 0) return "جاري التقدير...";
+  if (seconds < 60) return `${seconds} ثانية`;
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  if (m < 60) return `${m} د ${s} ث`;
+  const h = Math.floor(m / 60);
+  return `${h} س ${m % 60} د`;
+}
+
+export function formatTimeRemaining(expiresAt?: string | null): { text: string; urgent: boolean } | null {
+  if (!expiresAt) return null;
+  const iso = /[zZ]|[+-]\d{2}:\d{2}$/.test(expiresAt) ? expiresAt : `${expiresAt}Z`;
+  const targetMs = Date.parse(iso);
+  if (!Number.isFinite(targetMs)) return null;
+  const diffMs = targetMs - Date.now();
+  if (diffMs <= 0) return { text: "قيد الحذف التلقائي", urgent: true };
+  const totalHours = Math.ceil(diffMs / (1000 * 60 * 60));
+  if (totalHours <= 1) return { text: "أقل من ساعة", urgent: true };
+  if (totalHours < 24) return { text: `${totalHours} س متبقية`, urgent: totalHours <= 6 };
+  const days = Math.floor(totalHours / 24);
+  const remH = totalHours % 24;
+  if (remH === 0) {
+    return { text: days === 1 ? "يوم واحد متبقٍ" : days === 2 ? "يومان متبقيان" : `${days} أيام`, urgent: false };
+  }
+  const dayLabel = days === 1 ? "يوم" : days === 2 ? "يومان" : `${days} أيام`;
+  return { text: `${dayLabel} و${remH} س`, urgent: false };
+}

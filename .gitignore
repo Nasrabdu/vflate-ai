@@ -1,0 +1,12 @@
+# Secrets & local runtime data
+.env
+backend/.env
+backend/data/
+backend/.venv/
+**/__pycache__/
+*.pyc
+
+# Frontend
+frontend/node_modules/
+frontend/.next/
+frontend/.env*.local

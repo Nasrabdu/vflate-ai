@@ -1,0 +1,30 @@
+# --- API ---
+fastapi>=0.115
+uvicorn[standard]>=0.30
+sqlalchemy>=2.0
+pydantic>=2.7
+pydantic-settings>=2.3
+python-multipart>=0.0.9
+cryptography>=42.0
+psycopg[binary]>=3.2      # only needed when DATABASE_URL points to PostgreSQL
+
+# --- PDF / imaging ---
+pymupdf>=1.24
+pikepdf>=9.0
+fonttools>=4.50
+opencv-python-headless>=4.9
+numpy>=1.26
+pillow>=10.3
+scikit-image>=0.23
+python-docx>=1.1
+httpx>=0.27
+arabic-reshaper>=3.0
+python-bidi>=0.4
+
+# --- AI models (GPU) ---
+docuwarp>=1.0             # UVDoc document unwarping (ONNX)
+onnxruntime>=1.18         # or onnxruntime-gpu on CUDA Linux/Windows
+# Install torch (CUDA) first, then:
+# surya-ocr>=0.16,<0.18
+# transformers>=4.45
+# accelerate>=0.34

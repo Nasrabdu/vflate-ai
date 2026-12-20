@@ -1,0 +1,68 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: vflate
+      POSTGRES_PASSWORD: vflate_dev_password
+      POSTGRES_DB: vflate
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    environment:
+      DATABASE_URL: postgresql+psycopg://vflate:vflate_dev_password@postgres:5432/vflate
+      STORAGE_DIR: /data/storage
+      CORS_ORIGINS: http://localhost:3000
+    env_file:
+      - ./backend/.env
+    volumes:
+      - storage_data:/data/storage
+    ports:
+      - "8000:8000"
+    depends_on:
+      - postgres
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: python -m app.worker --mode all
+    environment:
+      DATABASE_URL: postgresql+psycopg://vflate:vflate_dev_password@postgres:5432/vflate
+      STORAGE_DIR: /data/storage
+    env_file:
+      - ./backend/.env
+    volumes:
+      - storage_data:/data/storage
+      - hf_cache:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    depends_on:
+      - postgres
+
+  web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    environment:
+      NEXT_PUBLIC_API_BASE: http://localhost:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+
+volumes:
+  pg_data:
+  storage_data:
+  hf_cache:

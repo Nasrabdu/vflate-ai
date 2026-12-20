@@ -1,0 +1,364 @@
+"""Document (job) endpoints."""
+from __future__ import annotations
+
+from datetime import timedelta
+
+import cv2
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import FileResponse
+from PIL import Image
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+
+from ..config import get_settings
+from ..db import get_db
+from ..models import Document, Page, Task, Upload, utcnow
+from ..ocr.router import is_engine_available, queue_for_engine
+from ..pipeline.processor import render_pdf_page_bgr
+from ..schemas import PRESETS, DocumentCreate, DocumentOut, DocumentPatch, RunOcrIn
+from ..services import queue
+from ..storage import doc_prefix, get_storage, page_key, source_key, upload_dir
+
+router = APIRouter(prefix="/api/v1/documents", tags=["documents"])
+settings = get_settings()
+
+ACTIVE = {"queued", "ingesting", "processing", "assembling"}
+
+
+def to_out(db: Session, d: Document) -> DocumentOut:
+    total = d.total_pages or d.source_page_count or 0
+    finished = d.done_pages + d.failed_pages
+    counts = dict(
+        db.query(Page.status, func.count(Page.id))
+        .filter(Page.document_id == d.id, Page.deleted.is_(False))
+        .group_by(Page.status)
+        .all()
+    )
+    active_left = (
+        counts.get("pending", 0)
+        + counts.get("processing", 0)
+        + counts.get("ocr_pending", 0)
+        + counts.get("ocr", 0)
+    )
+    doc_s = d.settings or {}
+    batch_total = int(doc_s.get("_batch_total") or 0)
+    progress = 0.0
+    if d.status in ("completed", "completed_with_errors"):
+        progress = 100.0
+    elif d.status == "processing" and batch_total > 0:
+        batch_done = max(0, batch_total - active_left)
+        progress = min(99.0, 100.0 * batch_done / batch_total)
+    elif total:
+        progress = min(99.0, 100.0 * finished / total)
+    eta = None
+    if d.started_at and d.status in ACTIVE and active_left > 0:
+        done_for_eta = max(0, batch_total - active_left) if batch_total > 0 else finished
+        if done_for_eta > 0:
+            elapsed = (utcnow() - d.started_at).total_seconds()
+            eta = int(elapsed / done_for_eta * active_left)
+    first_page = (
+        db.query(Page.id)
+        .filter(Page.document_id == d.id, Page.deleted.is_(False))
+        .order_by(Page.order_key, Page.sub_index)
+        .first()
+    )
+    ocr_done = (
+        db.query(func.count(Page.id))
+        .filter(
+            Page.document_id == d.id,
+            Page.deleted.is_(False),
+            (Page.ocr_engine.isnot(None)) | (Page.text_edited.is_(True)),
+        )
+        .scalar()
+        or 0
+    )
+    return DocumentOut(
+        id=d.id,
+        title=d.title,
+        status=d.status,
+        source_page_count=d.source_page_count,
+        total_pages=total,
+        done_pages=d.done_pages,
+        failed_pages=d.failed_pages,
+        progress=round(progress, 1),
+        eta_seconds=eta,
+        settings=d.settings or {},
+        output_ready=bool(d.output_key) and get_storage().exists(d.output_key),
+        output_size_bytes=d.output_size_bytes or 0,
+        source_size_bytes=d.source_size_bytes or 0,
+        error=d.error,
+        created_at=d.created_at,
+        started_at=d.started_at,
+        finished_at=d.finished_at,
+        expires_at=d.expires_at or (d.created_at + timedelta(hours=settings.document_ttl_hours) if d.created_at else None),
+        stage_counts=counts,
+        cover_page_id=first_page[0] if first_page else None,
+        ocr_done_pages=int(ocr_done),
+    )
+
+
+def get_doc_or_404(db: Session, doc_id: str) -> Document:
+    d = db.get(Document, doc_id)
+    if not d:
+        raise HTTPException(404, "المستند غير موجود")
+    return d
+
+
+@router.post("", response_model=DocumentOut)
+def create_document(body: DocumentCreate, db: Session = Depends(get_db)):
+    up = db.get(Upload, body.upload_id)
+    if not up or up.status != "completed":
+        raise HTTPException(400, "الرفع غير مكتمل")
+    st = get_storage()
+    s = body.settings.model_dump()
+    if s["preset"] in PRESETS:
+        s.update(PRESETS[s["preset"]])
+    title = (body.title or up.filename).rsplit(".pdf", 1)[0][:500]
+    d = Document(title=title, source_key="", settings=s, status="queued")
+    db.add(d)
+    db.flush()
+    st.put_file(source_key(d.id), st.path(f"{upload_dir(up.id)}/file.pdf"), move=True)
+    st.delete_prefix(upload_dir(up.id))
+    d.source_key = source_key(d.id)
+    d.source_size_bytes = st.size(d.source_key)
+    d.expires_at = utcnow() + timedelta(hours=settings.document_ttl_hours)
+    db.delete(up)
+    queue.enqueue(db, "ingest", "cpu", document_id=d.id, priority=10)
+    queue.log_event(db, d.id, "created", "تم استيراد الملف وإضافته إلى المكتبة")
+    db.commit()
+    return to_out(db, d)
+
+
+@router.get("", response_model=list[DocumentOut])
+def list_documents(db: Session = Depends(get_db)):
+    docs = db.query(Document).order_by(Document.created_at.desc()).limit(200).all()
+    return [to_out(db, d) for d in docs]
+
+
+@router.get("/{doc_id}", response_model=DocumentOut)
+def get_document(doc_id: str, db: Session = Depends(get_db)):
+    return to_out(db, get_doc_or_404(db, doc_id))
+
+
+@router.patch("/{doc_id}", response_model=DocumentOut)
+def patch_document(doc_id: str, body: DocumentPatch, db: Session = Depends(get_db)):
+    d = get_doc_or_404(db, doc_id)
+    t = body.title.strip()
+    if t:
+        d.title = t[:500]
+        db.commit()
+    return to_out(db, d)
+
+
+@router.get("/{doc_id}/cover")
+def document_cover(doc_id: str, db: Session = Depends(get_db)):
+    """Serve Page 1 cover image for the vFlat Library card (renders immediately from source.pdf if needed)."""
+    d = get_doc_or_404(db, doc_id)
+    st = get_storage()
+    first = (
+        db.query(Page)
+        .filter(Page.document_id == d.id, Page.deleted.is_(False))
+        .order_by(Page.order_key, Page.sub_index)
+        .first()
+    )
+    if first:
+        for name in ("clean_thumb.webp", "thumb.webp"):
+            k = page_key(d.id, first.id, name)
+            if st.exists(k):
+                return FileResponse(st.path(k), media_type="image/webp", headers={"Cache-Control": "no-cache"})
+
+    cover_k = f"{doc_prefix(d.id)}/cover.webp"
+    if not st.exists(cover_k):
+        if not st.exists(d.source_key):
+            raise HTTPException(404, "الغلاف غير جاهز")
+        bgr, _, _ = render_pdf_page_bgr(st.path(d.source_key), 0, dpi=110)
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        pil = Image.fromarray(rgb)
+        p = st.path(cover_k)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        pil.save(p, format="WEBP", quality=78)
+    return FileResponse(st.path(cover_k), media_type="image/webp", headers={"Cache-Control": "no-cache"})
+
+
+@router.post("/{doc_id}/run-ocr", response_model=DocumentOut)
+def run_ocr_on_document(doc_id: str, body: RunOcrIn, db: Session = Depends(get_db)):
+    """Triggered by the vFlat [T] 'نص' action bar button to recognize text across pages."""
+    d = get_doc_or_404(db, doc_id)
+    doc_s = dict(d.settings or {})
+    engine = body.ocr_engine or doc_s.get("ocr_engine", "surya")
+    if not is_engine_available(engine):
+        raise HTTPException(
+            422,
+            f"محرك القراءة ({engine}) غير مفعّل بعد — شغّل backend\\install_gpu_models.ps1 أو أضف مفتاح API في backend/.env",
+        )
+    doc_s["ocr_engine"] = engine
+    doc_s["auto_ocr"] = True
+    if body.token_saver is not None:
+        doc_s["token_saver"] = body.token_saver
+    if body.text_only is not None:
+        doc_s["text_only"] = body.text_only
+    if body.ocr_batch_size is not None:
+        doc_s["ocr_batch_size"] = max(1, min(4, int(body.ocr_batch_size)))
+    if body.preset and body.preset in PRESETS:
+        doc_s["preset"] = body.preset
+        doc_s.update(PRESETS[body.preset])
+    d.settings = doc_s
+
+    q = db.query(Page).filter(Page.document_id == d.id, Page.deleted.is_(False))
+    if body.scope == "selected":
+        if not body.page_ids:
+            raise HTTPException(400, "يرجى تحديد صفحة واحدة على الأقل للتحويل")
+        q = q.filter(Page.id.in_(body.page_ids))
+    elif body.scope == "unrecognized":
+        q = q.filter((Page.ocr_engine.is_(None)) | (Page.status.in_(["imported", "failed", "enhanced"])))
+    targets = q.order_by(Page.order_key, Page.sub_index).all()
+    if not targets:
+        return to_out(db, d)
+
+    doc_s["_batch_total"] = len(targets)
+    d.settings = doc_s
+    d.started_at = utcnow()
+
+    st = get_storage()
+    ocr_q = queue_for_engine(engine)
+    for idx, p in enumerate(targets):
+        if p.status in ("done", "enhanced"):
+            d.done_pages = max(0, d.done_pages - 1)
+        elif p.status == "failed":
+            d.failed_pages = max(0, d.failed_pages - 1)
+        p.error = None
+        has_clean_img = st.exists(page_key(d.id, p.id, "clean_full.png")) or st.exists(page_key(d.id, p.id, "clean.webp"))
+        if body.re_enhance or not has_clean_img:
+            p.status = "pending"
+            queue.enqueue(db, "process_page", "cpu", document_id=d.id, page_id=p.id, priority=15 + idx)
+        else:
+            p.status = "ocr_pending"
+            queue.enqueue(
+                db,
+                "ocr_page",
+                ocr_q,
+                document_id=d.id,
+                page_id=p.id,
+                payload={
+                    "engine": engine,
+                    "token_saver": bool(doc_s.get("token_saver", True)),
+                    "text_only": bool(doc_s.get("text_only", False)),
+                    "batch_size": max(1, min(4, int(doc_s.get("ocr_batch_size") or settings.gemini_batch_pages))),
+                },
+                priority=15 + idx,
+            )
+
+    d.status = "processing"
+    d.finished_at = None
+    queue.log_event(db, d.id, "ocr_started", f"بدء استخراج النص ({engine}) لـ {len(targets)} صفحة")
+    db.commit()
+    return to_out(db, d)
+
+
+@router.post("/{doc_id}/pause", response_model=DocumentOut)
+def pause(doc_id: str, db: Session = Depends(get_db)):
+    d = get_doc_or_404(db, doc_id)
+    if d.status in ("processing", "queued", "ingesting"):
+        d.settings = {**(d.settings or {}), "_resume_status": d.status}
+        d.status = "paused"
+        queue.log_event(db, d.id, "paused", "تم إيقاف المعالجة مؤقتاً")
+        db.commit()
+    return to_out(db, d)
+
+
+@router.post("/{doc_id}/resume", response_model=DocumentOut)
+def resume(doc_id: str, db: Session = Depends(get_db)):
+    d = get_doc_or_404(db, doc_id)
+    if d.status == "paused":
+        s = dict(d.settings or {})
+        d.status = s.pop("_resume_status", "processing")
+        d.settings = s
+        queue.log_event(db, d.id, "resumed", "تم استئناف المعالجة")
+        db.commit()
+        _maybe_finish(db, d)
+    return to_out(db, d)
+
+
+@router.post("/{doc_id}/cancel", response_model=DocumentOut)
+def cancel(doc_id: str, db: Session = Depends(get_db)):
+    d = get_doc_or_404(db, doc_id)
+    if d.status in ACTIVE or d.status == "paused":
+        d.status = "cancelled"
+        queue.cancel_document_tasks(db, d.id)
+        queue.log_event(db, d.id, "cancelled", "تم إلغاء المعالجة", level="warning")
+        db.commit()
+    return to_out(db, d)
+
+
+@router.post("/{doc_id}/retry-failed", response_model=DocumentOut)
+def retry_failed(doc_id: str, db: Session = Depends(get_db)):
+    d = get_doc_or_404(db, doc_id)
+    failed = db.query(Page).filter(Page.document_id == d.id, Page.status == "failed", Page.deleted.is_(False)).all()
+    if not failed:
+        return to_out(db, d)
+    for p in failed:
+        p.status = "pending"
+        p.error = None
+        p.retry_count += 1
+        queue.enqueue(db, "process_page", "cpu", document_id=d.id, page_id=p.id, priority=20)
+    d.failed_pages = max(0, d.failed_pages - len(failed))
+    d.status = "processing"
+    d.finished_at = None
+    queue.log_event(db, d.id, "retry", f"إعادة معالجة {len(failed)} صفحة فاشلة")
+    db.commit()
+    return to_out(db, d)
+
+
+@router.post("/{doc_id}/rebuild", response_model=DocumentOut)
+def rebuild(doc_id: str, db: Session = Depends(get_db)):
+    """Re-assemble the searchable PDF after manual edits (rotation, order, text, deletions)."""
+    d = get_doc_or_404(db, doc_id)
+    if d.status in ACTIVE:
+        raise HTTPException(409, "المستند قيد المعالجة")
+    d.status = "assembling"
+    queue.enqueue(db, "assemble", "cpu", document_id=d.id, priority=5)
+    db.commit()
+    return to_out(db, d)
+
+
+@router.delete("/{doc_id}")
+def delete_document(doc_id: str, db: Session = Depends(get_db)):
+    d = get_doc_or_404(db, doc_id)
+    queue.cancel_document_tasks(db, d.id)
+    db.query(Task).filter(Task.document_id == d.id).delete()
+    db.delete(d)
+    db.commit()
+    get_storage().delete_prefix(doc_prefix(doc_id))
+    return {"deleted": True}
+
+
+@router.get("/{doc_id}/download")
+def download(doc_id: str, db: Session = Depends(get_db)):
+    d = get_doc_or_404(db, doc_id)
+    st = get_storage()
+    if not d.output_key or not st.exists(d.output_key):
+        raise HTTPException(404, "الملف الناتج غير جاهز بعد")
+    return FileResponse(st.path(d.output_key), media_type="application/pdf", filename=f"{d.title}-searchable.pdf")
+
+
+@router.get("/{doc_id}/source")
+def source(doc_id: str, db: Session = Depends(get_db)):
+    d = get_doc_or_404(db, doc_id)
+    return FileResponse(get_storage().path(d.source_key), media_type="application/pdf", filename=f"{d.title}.pdf")
+
+
+def _maybe_finish(db: Session, d: Document) -> None:
+    """If no page is left unfinished, trigger assembly (used after resume)."""
+    left = (
+        db.query(func.count(Page.id))
+        .filter(
+            Page.document_id == d.id,
+            Page.deleted.is_(False),
+            Page.status.in_(["pending", "processing", "ocr_pending", "ocr"]),
+        )
+        .scalar()
+    )
+    if d.status == "processing" and left == 0 and d.total_pages:
+        d.status = "assembling"
+        queue.enqueue(db, "assemble", "cpu", document_id=d.id, priority=5)
+        db.commit()
