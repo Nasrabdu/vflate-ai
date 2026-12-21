@@ -115,6 +115,8 @@ export const api = {
     req<PageOut>(`/api/v1/pages/${pageId}`, { method: "PATCH", body: JSON.stringify(body) }),
   reprocessPage: (pageId: string, overrides: Record<string, unknown>) =>
     req<PageOut>(`/api/v1/pages/${pageId}/reprocess`, { method: "POST", body: JSON.stringify({ overrides }) }),
+  cancelPageOcr: (pageId: string) =>
+    req<PageOut>(`/api/v1/pages/${pageId}/cancel`, { method: "POST" }),
   batchPages: (docId: string, page_ids: string[], action: "delete" | "rotate_cw") =>
     req<{ updated: number }>(`/api/v1/documents/${docId}/pages/batch`, {
       method: "POST",

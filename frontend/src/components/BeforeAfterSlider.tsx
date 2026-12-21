@@ -138,7 +138,7 @@ export function BeforeAfterSlider({
           </div>
         )}
 
-        {/* Search match highlights */}
+        {/* Search match highlights — vivid high-contrast marker that keeps black Arabic ink razor sharp */}
         {highlightBoxes.length > 0 && (
           <div className="pointer-events-none absolute inset-0 z-15">
             {highlightBoxes.map((b, i) => (
@@ -147,10 +147,10 @@ export function BeforeAfterSlider({
                 style={{
                   left: `${b[0] * 100}%`,
                   top: `${b[1] * 100}%`,
-                  width: `${Math.max(1, (b[2] - b[0]) * 100)}%`,
-                  height: `${Math.max(1, (b[3] - b[1]) * 100)}%`,
+                  width: `${Math.max(1.5, (b[2] - b[0]) * 100)}%`,
+                  height: `${Math.max(1.5, (b[3] - b[1]) * 100)}%`,
                 }}
-                className="absolute rounded-[3px] border-2 border-amber-500 bg-amber-300/45 shadow-sm"
+                className="absolute rounded-[4px] border-2 border-orange-500 bg-[#ffea00]/70 shadow-[0_0_0_2px_rgba(255,152,0,0.35)] mix-blend-multiply"
               />
             ))}
           </div>

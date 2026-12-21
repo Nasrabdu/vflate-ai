@@ -32,23 +32,27 @@ QUALITY_PROFILES = {
 }
 
 _font_lock = threading.Lock()
-_INVISIBLE_FONT_PATH = Path(__file__).resolve().parent.parent / "assets" / "VflateInvisible.ttf"
+_INVISIBLE_FONT_PATH = Path(__file__).resolve().parent.parent / "assets" / "VflateInvisible_v2.ttf"
 
 
 def ensure_invisible_unicode_font() -> Path:
-    """Create (once) a tiny ~7KB 1-to-1 Unicode GlyphlessFont TTF for invisible PDF text layers.
+    """Create (once) a compact ~12KB 1-to-1 Unicode TTF with FULL-HEIGHT glyph bounding boxes.
 
-    Why not a standard Windows TTF (like Arial/Tahoma)?
-    Standard Arabic TTFs map multiple codepoints to the same glyph ID (e.g. 0x0627 & 0xFE8D,
-    0x0020 & 0x00A0), which corrupts PDF /ToUnicode CMaps and breaks Arabic Ctrl+F search & copy-paste.
-    A 1-to-1 unique-glyph TTF guarantees exact logical Arabic + English Unicode round-tripping
-    across Chrome, Edge, Adobe Acrobat, PDF.js, and PyMuPDF with < 8 KB overhead across 1,000 pages.
+    Two critical properties for crystal-clear Arabic + English search highlights across ALL PDF
+    viewers (Android Google Drive / PDFium, Chrome, Edge, Adobe Acrobat, Apple Preview, Foxit):
+      1. 1-to-1 unique glyph per Unicode codepoint -> exact logical /ToUnicode CMap (no reversed
+         Presentation Forms or NBSP corruption).
+      2. Real non-zero full-height rectangular glyph contours (yMin=-200 .. yMax=860, sCapHeight=820)
+         instead of empty 0-height glyphs. Because the PDF text layer uses `3 Tr` (render_mode=3,
+         invisible), nothing is drawn visually on the page — yet every PDF viewer's search &
+         selection engine reads the full glyph height and paints a bold, vivid, full-height
+         highlight bar directly over matched words instead of a faint 1px hairline!
     """
-    if _INVISIBLE_FONT_PATH.exists() and _INVISIBLE_FONT_PATH.stat().st_size > 2000:
+    if _INVISIBLE_FONT_PATH.exists() and _INVISIBLE_FONT_PATH.stat().st_size > 3000:
         return _INVISIBLE_FONT_PATH
 
     with _font_lock:
-        if _INVISIBLE_FONT_PATH.exists() and _INVISIBLE_FONT_PATH.stat().st_size > 2000:
+        if _INVISIBLE_FONT_PATH.exists() and _INVISIBLE_FONT_PATH.stat().st_size > 3000:
             return _INVISIBLE_FONT_PATH
 
         codepoints = (
@@ -66,27 +70,57 @@ def ensure_invisible_unicode_font() -> Path:
         fb.setupGlyphOrder(glyph_order)
         fb.setupCharacterMap(cmap)
 
-        pen = TTGlyphPen(None)
-        empty_glyph = pen.glyph()
-        fb.setupGlyf({g: empty_glyph for g in glyph_order})
+        def _box_glyph(width: int, y_min: int = -200, y_max: int = 860):
+            pen = TTGlyphPen(None)
+            if width > 0:
+                pen.moveTo((0, y_min))
+                pen.lineTo((0, y_max))
+                pen.lineTo((width, y_max))
+                pen.lineTo((width, y_min))
+                pen.closePath()
+            return pen.glyph()
 
+        empty_glyph = _box_glyph(0)
+        glyph_cache: dict[int, object] = {}
+
+        def _cached_box(w: int):
+            if w not in glyph_cache:
+                glyph_cache[w] = _box_glyph(w)
+            return glyph_cache[w]
+
+        glyf_map = {".notdef": _cached_box(500)}
         metrics = {".notdef": (500, 0)}
         for cp in codepoints:
             g = f"u{cp:04X}"
             if 0x064B <= cp <= 0x065F or cp == 0x0670:  # zero-width diacritics (tashkeel)
                 w = 0
-            elif cp == 0x0020:
+                glyf_map[g] = empty_glyph
+            elif cp == 0x0020:  # space gets full-height highlight bridge width too (invisible under 3 Tr)
                 w = 300
+                glyf_map[g] = _cached_box(w)
             elif 0x0600 <= cp <= 0x077F:
                 w = 480
+                glyf_map[g] = _cached_box(w)
             else:
                 w = 520
+                glyf_map[g] = _cached_box(w)
             metrics[g] = (w, 0)
 
+        fb.setupGlyf(glyf_map)
         fb.setupHorizontalMetrics(metrics)
-        fb.setupHorizontalHeader(ascent=850, descent=-200)
+        fb.setupHorizontalHeader(ascent=880, descent=-220)
         fb.setupNameTable({"familyName": "VflateInvisible", "styleName": "Regular"})
-        fb.setupOS2(sTypoAscender=850, sTypoDescender=-200, usWinAscent=850, usWinDescent=200)
+        fb.setupOS2(
+            version=4,
+            sTypoAscender=880,
+            sTypoDescender=-220,
+            sTypoLineGap=0,
+            usWinAscent=880,
+            usWinDescent=220,
+            sCapHeight=820,
+            sxHeight=560,
+            fsSelection=0x00C0,  # REGULAR | USE_TYPO_METRICS
+        )
         fb.setupPost()
         fb.setupMaxp()
 
@@ -94,6 +128,10 @@ def ensure_invisible_unicode_font() -> Path:
         tmp = _INVISIBLE_FONT_PATH.with_suffix(".tmp.ttf")
         fb.save(str(tmp))
         os.replace(tmp, _INVISIBLE_FONT_PATH)
+        # Clean up legacy v1 0-height font if present
+        legacy = _INVISIBLE_FONT_PATH.with_name("VflateInvisible.ttf")
+        if legacy.exists():
+            legacy.unlink(missing_ok=True)
         return _INVISIBLE_FONT_PATH
 
 
@@ -156,8 +194,14 @@ def _inject_invisible_text_layer(
     raw_text: str,
     text_edited: bool,
     inv_font: fitz.Font,
+    inv_font_path: Path | None = None,
 ) -> None:
-    """Overlay an invisible (render_mode=3) 1-to-1 Unicode BiDi text layer over the scanned image."""
+    """Overlay an invisible (render_mode=3) 1-to-1 Unicode BiDi text layer over the scanned image.
+
+    Uses a single deduplicated font resource ('FInv') per page with full-height glyph boxes and
+    exact horizontal matrix scaling so search highlights in Android Google Drive / Chrome / Edge /
+    Adobe Reader appear as bold, full-height, accurately aligned bars over matched words.
+    """
     effective_lines = lines
     if text_edited or (not effective_lines and raw_text.strip()):
         split_lines = [ln for ln in clean_ocr_text(raw_text).splitlines() if ln.strip()]
@@ -175,8 +219,8 @@ def _inject_invisible_text_layer(
     if not effective_lines:
         return
 
-    tw = fitz.TextWriter(pdf_page.rect)
-    wrote_any = False
+    font_path = inv_font_path or ensure_invisible_unicode_font()
+    pdf_page.insert_font(fontname="FInv", fontfile=str(font_path))
 
     for ln in effective_lines:
         txt = clean_ocr_text(str(ln.get("text", "")))
@@ -187,8 +231,8 @@ def _inject_invisible_text_layer(
         y0 = max(1.0, float(bbox[1]) * h_pt)
         x1 = min(w_pt - 1.0, float(bbox[2]) * w_pt)
         y1 = min(h_pt - 1.0, float(bbox[3]) * h_pt)
-        box_w = max(6.0, x1 - x0)
-        box_h = max(6.0, y1 - y0)
+        box_w = max(8.0, x1 - x0)
+        box_h = max(10.0, y1 - y0)
 
         # Visual-order BiDi layout (ISO 32000 PDF convention) with 1-to-1 logical codepoints (no presentation forms)
         if has_arabic(txt):
@@ -197,26 +241,39 @@ def _inject_invisible_text_layer(
         else:
             draw_txt = txt
 
-        fs = max(4.0, min(48.0, box_h * 0.78))
+        # Preserve 100% full line height vertically (never shrink fontsize to fit width!)
+        # and stretch horizontally via matrix scaling so search highlights cover [x0, y0, x1, y1] boldly.
+        fs = max(8.0, min(140.0, box_h / 1.02))
         measured_w = inv_font.text_length(draw_txt, fontsize=fs)
-        if measured_w > box_w * 1.02 and measured_w > 0:
-            fs = max(3.0, fs * (box_w / measured_w))
+        if measured_w <= 0.1:
+            continue
 
-        baseline_y = min(h_pt - 2.0, max(fs + 1.0, y0 + box_h * 0.80))
-        if has_arabic(txt) and is_rtl_text(txt):
-            text_w = inv_font.text_length(draw_txt, fontsize=fs)
-            start_x = max(x0, x1 - text_w)
+        sx = max(0.25, min(3.5, box_w / measured_w))
+        drawn_w = measured_w * sx
+
+        # Align glyph bbox (-200..+860 = 1060 em units) dead-center onto [y0..y1]
+        baseline_y = y0 + box_h * (860.0 / 1060.0)
+        baseline_y = min(h_pt - max(2.0, fs * 0.20), max(fs * 0.86 + 1.0, baseline_y))
+
+        if drawn_w < box_w - 1.0:
+            # If horizontal stretch hit max clamp (e.g. a short word inside a wide box), anchor cleanly
+            start_x = (x1 - drawn_w) if (has_arabic(txt) and is_rtl_text(txt)) else x0
         else:
             start_x = x0
 
         try:
-            tw.append(fitz.Point(start_x, baseline_y), draw_txt, font=inv_font, fontsize=fs)
-            wrote_any = True
+            pivot = fitz.Point(start_x, baseline_y)
+            morph = (pivot, fitz.Matrix(sx, 1.0)) if abs(sx - 1.0) > 0.02 else None
+            pdf_page.insert_text(
+                pivot,
+                draw_txt,
+                fontsize=fs,
+                fontname="FInv",
+                render_mode=3,  # 3 Tr = invisible searchable & selectable text
+                morph=morph,
+            )
         except Exception as e:  # noqa: BLE001
-            log.debug("Failed appending invisible line text '%s': %s", txt[:30], e)
-
-    if wrote_any:
-        tw.write_text(pdf_page, render_mode=3)  # 3 Tr = invisible searchable & selectable text
+            log.debug("Failed inserting invisible line text '%s': %s", txt[:30], e)
 
 
 def build_searchable_pdf(
@@ -237,7 +294,8 @@ def build_searchable_pdf(
     tmp_raw = out_path.with_suffix(".raw.pdf")
     tmp_lin = out_path.with_suffix(".lin.pdf")
 
-    inv_font = fitz.Font(fontfile=str(ensure_invisible_unicode_font()))
+    inv_font_path = ensure_invisible_unicode_font()
+    inv_font = fitz.Font(fontfile=str(inv_font_path))
 
     source_pdf_path = st.path(doc.source_key)
     src_doc = fitz.open(source_pdf_path)
@@ -295,6 +353,7 @@ def build_searchable_pdf(
                 raw_text=p.raw_text or "",
                 text_edited=bool(p.text_edited),
                 inv_font=inv_font,
+                inv_font_path=inv_font_path,
             )
 
         out_doc.set_metadata(

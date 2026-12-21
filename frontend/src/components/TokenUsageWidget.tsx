@@ -443,7 +443,9 @@ export function SmartOcrSaverPanel({
       <div className="flex items-center justify-between gap-2 border-t border-[#dcf7ef] pt-2 text-xs">
         <div>
           <div className="font-semibold text-[#14171f]">وضع «نص فقط» (بدون إحداثيات)</div>
-          <div className="text-[10px] text-gray-500">أسرع وأقل توكن إخراج عند التصدير إلى Word / TXT</div>
+          <div className="text-[10px] text-gray-500">
+            للتصدير إلى Word / TXT فقط — لملف PDF قابل للبحث بإبراز دقيق فوق الكلمات اتركه مطفأ
+          </div>
         </div>
         <button
           type="button"

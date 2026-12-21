@@ -153,8 +153,15 @@ def run_api_integration_test() -> None:
             assert dl_r.status_code == 200 and dl_r.content.startswith(b"%PDF-")
             out_pdf = fitz.open(stream=dl_r.content, filetype="pdf")
             assert out_pdf.page_count == 3
-            assert len(out_pdf[0].search_for("المعرفة")) >= 1
-            assert len(out_pdf[0].search_for("Vflate")) >= 1
+            ar_hits = out_pdf[0].search_for("المعرفة")
+            en_hits = out_pdf[0].search_for("Vflate")
+            assert len(ar_hits) >= 1 and len(en_hits) >= 1
+            # Verify full-height bold highlight boxes (not 0-height thin lines) & single deduplicated font
+            ar_union = fitz.Rect()
+            for rr in ar_hits:
+                ar_union |= rr
+            assert ar_union.height >= 25.0, f"Highlight box too thin ({ar_union.height:.1f}pt)!"
+            assert len(out_pdf[0].get_fonts(full=True)) == 1
             out_pdf.close()
 
             # Verify 'Select All' (scope='all') queues all 3 pages cleanly
@@ -170,6 +177,21 @@ def run_api_integration_test() -> None:
                     Task.status == "pending",
                 ).count()
                 assert queued_all >= 3, f"Expected all 3 pages queued by scope='all', got {queued_all}"
+                p1_id = (
+                    db.query(Page)
+                    .filter(Page.document_id == doc_id)
+                    .order_by(Page.order_key)
+                    .all()[1]
+                    .id
+                )
+
+            # Verify single-page vFlat 'Cancel' endpoint cancels ONLY that page
+            cancel_r = client.post(f"/api/v1/pages/{p1_id}/cancel")
+            assert cancel_r.status_code == 200, cancel_r.text
+            assert cancel_r.json()["status"] == "imported", cancel_r.json()
+            with SessionLocal() as db:
+                rem_p1 = db.query(Task).filter(Task.page_id == p1_id, Task.status == "pending").count()
+                assert rem_p1 == 0, f"Expected 0 pending tasks for cancelled page, got {rem_p1}"
 
             # Verify DOCX export works
             with SessionLocal() as db:

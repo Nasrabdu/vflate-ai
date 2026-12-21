@@ -231,8 +231,11 @@ def handle_process_page(task: Task) -> None:
         page = db.get(Page, task.page_id)
         if not doc or not page or doc.status == "cancelled" or page.deleted:
             return
+        if page.status not in ("pending", "processing"):
+            return
 
         page.status = "processing"
+        queue.log_event(db, doc.id, "page_processing", "جاري تحسين الصفحة...", page_id=page.id)
         db.commit()
 
         eff = _effective_settings(doc, page)
@@ -276,6 +279,11 @@ def handle_process_page(task: Task) -> None:
             page.status = "done"
             db.commit()
             _check_and_trigger_assembly(db, doc.id)
+            return
+
+        # Re-check in case user clicked Cancel on this page during image enhancement
+        db.refresh(page)
+        if page.status != "processing" or page.deleted:
             return
 
         auto_ocr = bool(eff.get("auto_ocr", True))
@@ -325,6 +333,8 @@ def handle_ocr_tasks(tasks: list[Task]) -> dict[int, str | None]:
             page = db.get(Page, t.page_id)
             if not doc or not page or doc.status == "cancelled" or page.deleted:
                 continue
+            if page.status not in ("ocr_pending", "ocr"):
+                continue
             eff = _effective_settings(doc, page)
             tp = t.payload or {}
             engine = tp.get("engine") or eff.get("ocr_engine", "surya")
@@ -338,6 +348,7 @@ def handle_ocr_tasks(tasks: list[Task]) -> dict[int, str | None]:
                 errors[t.id] = "صورة الصفحة المعالجة غير موجودة"
                 continue
             page.status = "ocr"
+            queue.log_event(db, doc.id, "page_ocr", "جاري التعرف على النص...", page_id=page.id)
             groups.setdefault((engine, token_saver, text_only), []).append((t, doc.id, page.id, langs, st.path(img_k)))
         db.commit()
 
@@ -361,7 +372,7 @@ def handle_ocr_tasks(tasks: list[Task]) -> dict[int, str | None]:
             with SessionLocal() as db:
                 for (t, doc_id, page_id, _, _), res in zip(items, results):
                     page = db.get(Page, page_id)
-                    if not page:
+                    if not page or page.status != "ocr":
                         continue
                     data_dict = res.to_dict()
                     st.put_bytes(

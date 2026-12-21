@@ -50,8 +50,12 @@ import {
 import {
   VflatImportIcon,
   VflatOcrTextIcon,
+  VflatPageProcessingOverlay,
   VflatPageTBadge,
   VflatPdfIcon,
+  VflatRunOcrFloatButton,
+  VflatViewerModePill,
+  VflatViewerWorkPill,
 } from "@/components/VflatIcons";
 import {
   api,
@@ -101,19 +105,26 @@ function StudioInner({ id }: { id: string }) {
 
   // Opened single-page inspector modal (null = showing the vFlat grid)
   const [openPageId, setOpenPageId] = useState<string | null>(initialPageParam);
+  const [viewerTab, setViewerTab] = useState<"image" | "text">("image");
+  const [splitCompare, setSplitCompare] = useState(false);
   const [detail, setDetail] = useState<PageDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
-  const [viewMode, setViewMode] = useState<"compare" | "clean" | "orig">("compare");
+  const [viewMode, setViewMode] = useState<"compare" | "clean" | "orig">("clean");
   const [showOcrBoxes, setShowOcrBoxes] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [activeLineIdx, setActiveLineIdx] = useState<number | null>(null);
   const [draftText, setDraftText] = useState("");
+  const [textDirty, setTextDirty] = useState(false);
   const [savingText, setSavingText] = useState(false);
   const [copied, setCopied] = useState(false);
   const [reColor, setReColor] = useState<ColorMode>("bw");
   const [reDewarp, setReDewarp] = useState(true);
   const [showPageEnhancePop, setShowPageEnhancePop] = useState(false);
   const [reprocessing, setReprocessing] = useState(false);
+  const [quickOcrBusy, setQuickOcrBusy] = useState(false);
+  const [cancellingPage, setCancellingPage] = useState(false);
+  const [ocrStartBanner, setOcrStartBanner] = useState(false);
+  const ocrBannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Search drawer
   const [searchOpen, setSearchOpen] = useState(false);
@@ -162,6 +173,13 @@ function StudioInner({ id }: { id: string }) {
     setToast(msg);
     setTimeout(() => setToast(null), 3200);
   };
+
+  const showOcrStartSnackbar = useCallback(() => {
+    setOcrStartBanner(true);
+    refreshTokenUsage();
+    if (ocrBannerTimerRef.current) clearTimeout(ocrBannerTimerRef.current);
+    ocrBannerTimerRef.current = setTimeout(() => setOcrStartBanner(false), 4600);
+  }, [refreshTokenUsage]);
 
   const fetchAll = useCallback(async () => {
     try {
@@ -212,28 +230,62 @@ function StudioInner({ id }: { id: string }) {
     return () => es.close();
   }, [id, fetchAll, refreshEngines, refreshTokenUsage]);
 
-  const loadDetail = useCallback(async (pid: string) => {
-    setLoadingDetail(true);
-    setActiveLineIdx(null);
-    setShowPageEnhancePop(false);
+  const loadDetail = useCallback(async (pid: string, silent = false) => {
+    if (!silent) {
+      setLoadingDetail(true);
+      setActiveLineIdx(null);
+      setShowPageEnhancePop(false);
+      setTextDirty(false);
+    }
     try {
       const d = await api.getPageDetail(pid);
       setDetail(d);
-      setDraftText(d.raw_text || "");
-      setReColor(((d.overrides?.color_mode as ColorMode) || "bw") as ColorMode);
-      setReDewarp(Boolean(d.overrides?.dewarp ?? true));
+      if (!silent) {
+        setDraftText(d.raw_text || "");
+        setReColor(((d.overrides?.color_mode as ColorMode) || "bw") as ColorMode);
+        setReDewarp(Boolean(d.overrides?.dewarp ?? true));
+      } else {
+        setTextDirty((dirty) => {
+          if (!dirty) setDraftText(d.raw_text || "");
+          return dirty;
+        });
+      }
     } finally {
-      setLoadingDetail(false);
+      if (!silent) setLoadingDetail(false);
     }
   }, []);
 
   useEffect(() => {
     if (openPageId) {
-      loadDetail(openPageId).catch(() => {});
+      loadDetail(openPageId, false).catch(() => {});
     } else {
       setDetail(null);
+      setSplitCompare(false);
     }
   }, [openPageId, loadDetail]);
+
+  const hasActivePages =
+    pages.some((p) => p.status === "pending" || p.status === "processing" || p.status === "ocr_pending" || p.status === "ocr") ||
+    Boolean(doc && ACTIVE_DOC_STATES.includes(doc.status));
+
+  // Fast live polling (1.2s) while any page is queued/running so vFlat T-ring & viewer pills animate in real time
+  useEffect(() => {
+    if (!hasActivePages) return;
+    const iv = setInterval(() => {
+      Promise.all([api.getDocument(id), api.listPages(id)])
+        .then(([d, list]) => {
+          setDoc(d);
+          setPages(list);
+          setImgBust((b) => b + 1);
+          refreshTokenUsage();
+        })
+        .catch(() => {});
+      if (openPageId) {
+        loadDetail(openPageId, true).catch(() => {});
+      }
+    }, 1200);
+    return () => clearInterval(iv);
+  }, [hasActivePages, id, openPageId, loadDetail, refreshTokenUsage]);
 
   // Row virtualizer so 1,000 page containers scroll effortlessly at 60fps
   const rowCount = Math.ceil(pages.length / cols);
@@ -324,6 +376,13 @@ function StudioInner({ id }: { id: string }) {
       setErrMsg("يرجى تحديد صفحة واحدة على الأقل أو اختيار «تحديد الكل».");
       return;
     }
+    const targetIdSet =
+      ocrScope === "selected"
+        ? new Set(selectedPageIds)
+        : ocrScope === "unrecognized"
+          ? new Set(pages.filter((p) => !p.has_text).map((p) => p.id))
+          : new Set(pages.map((p) => p.id));
+
     setOcrRunningReq(true);
     try {
       const updated = await api.runDocumentOcr(id, {
@@ -335,15 +394,67 @@ function StudioInner({ id }: { id: string }) {
         ocr_batch_size: ocrBatchSize,
       });
       setDoc(updated);
+      // Immediately reflect vFlat 'waiting' gray T-circle inside targeted containers
+      setPages((prev) =>
+        prev.map((p) => (targetIdSet.has(p.id) ? { ...p, status: "pending", error: null } : p))
+      );
       setOcrSheetOpen(false);
       setSelectedPageIds(new Set());
       setSelectMode(false);
-      showToast("بدأ تحويل الصفحات المحددة إلى نصوص قابلة للبحث...");
+      showOcrStartSnackbar();
       await fetchAll();
     } catch (e) {
       setErrMsg(e instanceof Error ? e.message : "تعذّر بدء استخراج النص");
     } finally {
       setOcrRunningReq(false);
+    }
+  };
+
+  /** Direct 1-tap OCR start for the currently opened page inside the vFlat Single-Page Viewer (video 00:15 -> 00:16) */
+  const handleQuickSinglePageOcr = async (pid: string) => {
+    const picked = engines.find((e) => e.id === ocrEnginePick && e.available) || engines.find((e) => e.available);
+    if (!picked) {
+      setSelectedPageIds(new Set([pid]));
+      openOcrModal("selected");
+      return;
+    }
+    setQuickOcrBusy(true);
+    try {
+      setPages((prev) => prev.map((p) => (p.id === pid ? { ...p, status: "pending", error: null } : p)));
+      setDetail((prev) => (prev && prev.id === pid ? { ...prev, status: "pending", error: null } : prev));
+      const updated = await api.runDocumentOcr(id, {
+        ocr_engine: picked.id,
+        scope: "selected",
+        page_ids: [pid],
+        token_saver: tokenSaver,
+        text_only: textOnly,
+        ocr_batch_size: ocrBatchSize,
+      });
+      setDoc(updated);
+      showOcrStartSnackbar();
+      fetchAll();
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : "تعذّر بدء التعرف على النص");
+      fetchAll();
+      loadDetail(pid, true).catch(() => {});
+    } finally {
+      setQuickOcrBusy(false);
+    }
+  };
+
+  /** vFlat 'Cancel' button inside the floating work pill (video 00:11–00:24) */
+  const handleCancelSinglePage = async (pid: string) => {
+    setCancellingPage(true);
+    try {
+      const updatedPage = await api.cancelPageOcr(pid);
+      setPages((prev) => prev.map((p) => (p.id === pid ? { ...p, ...updatedPage } : p)));
+      setDetail((prev) => (prev && prev.id === pid ? { ...prev, ...updatedPage } : prev));
+      showToast("تم إلغاء معالجة الصفحة");
+      fetchAll();
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : "تعذّر إلغاء المعالجة");
+    } finally {
+      setCancellingPage(false);
     }
   };
 
@@ -499,8 +610,38 @@ function StudioInner({ id }: { id: string }) {
         onChange={(e) => handleQuickImport(e.target.files?.[0])}
       />
 
-      {/* ---------- Exact vFlat Folder Header (Screenshot 2) ---------- */}
+      {/* ---------- Exact vFlat Folder Header (normal & selection mode matching video 00:00–00:02) ---------- */}
       <header className="z-30 shrink-0 border-b border-[#eceeef] bg-white">
+        {selectMode || selectedPageIds.size > 0 ? (
+          <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-4 sm:px-6">
+            {/* Right: X cancel + "تم تحديد X" */}
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectMode(false);
+                  setSelectedPageIds(new Set());
+                }}
+                aria-label="إلغاء التحديد"
+                className="flex h-10 w-10 items-center justify-center rounded-full text-[#14171f] transition hover:bg-gray-100"
+              >
+                <X className="h-6 w-6" />
+              </button>
+              <span className="text-[19px] font-bold text-[#14171f] tabular-nums">
+                تم تحديد {selectedPageIds.size}
+              </span>
+            </div>
+
+            {/* Left: "اختر الكل" */}
+            <button
+              type="button"
+              onClick={selectAllPages}
+              className="rounded-full px-3.5 py-1.5 text-[15px] font-bold text-[#14171f] transition hover:bg-[#ebfbf7] hover:text-[#158d75]"
+            >
+              {selectedPageIds.size === pages.length && pages.length > 0 ? "إلغاء الكل" : "اختر الكل"}
+            </button>
+          </div>
+        ) : (
         <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-3 sm:px-6">
           {/* Right: Back arrow to Library */}
           <div className="flex items-center gap-2">
@@ -561,52 +702,38 @@ function StudioInner({ id }: { id: string }) {
             })()}
           </div>
 
-          {/* Left: Search & Menu */}
+          {/* Left: API Keys, Search & Menu */}
           <div className="flex items-center gap-1">
-            {selectMode ? (
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectMode(false);
-                  setSelectedPageIds(new Set());
-                }}
-                className="rounded-full bg-gray-100 px-3 py-1.5 text-xs font-bold text-gray-700"
-              >
-                إلغاء ({selectedPageIds.size})
-              </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setApiKeysOpen(true)}
-                  className="flex h-10 w-10 items-center justify-center rounded-full text-[#14171f] transition hover:bg-gray-100"
-                  aria-label="إدارة مفاتيح API"
-                  title="إدارة مفاتيح API بأمان"
-                >
-                  <KeyRound className="h-5 w-5 text-[#1cad90]" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSearchOpen((v) => !v)}
-                  className={`flex h-10 w-10 items-center justify-center rounded-full transition ${
-                    searchOpen ? "bg-[#ebfbf7] text-[#1cad90]" : "text-[#14171f] hover:bg-gray-100"
-                  }`}
-                  aria-label="بحث في النصوص"
-                >
-                  <Search className="h-5 w-5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMoreSheetOpen(true)}
-                  className="flex h-10 w-10 items-center justify-center rounded-full text-[#14171f] transition hover:bg-gray-100"
-                  aria-label="خيارات إضافية"
-                >
-                  <MoreVertical className="h-5 w-5" />
-                </button>
-              </>
-            )}
+            <button
+              type="button"
+              onClick={() => setApiKeysOpen(true)}
+              className="flex h-10 w-10 items-center justify-center rounded-full text-[#14171f] transition hover:bg-gray-100"
+              aria-label="إدارة مفاتيح API"
+              title="إدارة مفاتيح API بأمان"
+            >
+              <KeyRound className="h-5 w-5 text-[#1cad90]" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setSearchOpen((v) => !v)}
+              className={`flex h-10 w-10 items-center justify-center rounded-full transition ${
+                searchOpen ? "bg-[#ebfbf7] text-[#1cad90]" : "text-[#14171f] hover:bg-gray-100"
+              }`}
+              aria-label="بحث في النصوص"
+            >
+              <Search className="h-5 w-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setMoreSheetOpen(true)}
+              className="flex h-10 w-10 items-center justify-center rounded-full text-[#14171f] transition hover:bg-gray-100"
+              aria-label="خيارات إضافية"
+            >
+              <MoreVertical className="h-5 w-5" />
+            </button>
           </div>
         </div>
+        )}
 
         {/* Thin live progress bar when enhancing / running OCR on pages */}
         {doc && activeJob && (
@@ -894,11 +1021,8 @@ function StudioInner({ id }: { id: string }) {
                     {rowPages.map((p) => {
                       const isSelected = selectedPageIds.has(p.id);
                       const hasAnySelection = selectMode || selectedPageIds.size > 0;
-                      const badgeState: "done" | "running" | "unrecognized" = p.has_text
-                        ? "done"
-                        : p.status === "ocr" || p.status === "ocr_pending" || p.status === "pending" || p.status === "processing"
-                          ? "running"
-                          : "unrecognized";
+                      const isWaiting = p.status === "pending" || p.status === "ocr_pending";
+                      const isRunning = p.status === "processing" || p.status === "ocr";
                       const thumbKind =
                         !showOriginalInGrid && p.has_clean ? "clean_thumb" : "thumb";
 
@@ -912,6 +1036,7 @@ function StudioInner({ id }: { id: string }) {
                               if (hasAnySelection) toggleSelectPage(p.id);
                               else {
                                 setHighlightBoxes([]);
+                                setViewerTab("image");
                                 setOpenPageId(p.id);
                               }
                             }}
@@ -919,11 +1044,14 @@ function StudioInner({ id }: { id: string }) {
                               if (e.key === "Enter" || e.key === " ") {
                                 e.preventDefault();
                                 if (hasAnySelection) toggleSelectPage(p.id);
-                                else setOpenPageId(p.id);
+                                else {
+                                  setViewerTab("image");
+                                  setOpenPageId(p.id);
+                                }
                               }
                             }}
-                            className={`vflat-page-card group relative aspect-[1/1.38] w-full cursor-pointer overflow-hidden rounded-[6px] p-1.5 sm:p-2.5 ${
-                              isSelected ? "!border-[#23c2a2] bg-[#f4fdfb] ring-2 ring-[#23c2a2]/40" : ""
+                            className={`vflat-page-card group relative aspect-[1/1.38] w-full cursor-pointer overflow-hidden rounded-[6px] p-1.5 transition sm:p-2.5 ${
+                              isSelected ? "!border-2 !border-[#23c2a2] bg-[#f4fdfb]" : ""
                             }`}
                           >
                             {/* Actual Page Image inside the container */}
@@ -936,46 +1064,46 @@ function StudioInner({ id }: { id: string }) {
                               />
                             </div>
 
-                            {/* Iconic vFlat [T] Badge in Top-Right corner of page container */}
-                            <div className="absolute right-2 top-2 z-10 sm:right-2.5 sm:top-2.5">
-                              <VflatPageTBadge
-                                state={badgeState}
+                            {/* Exact vFlat Centered Processing Overlay (video 00:03–00:10):
+                                Gray T-circle when waiting, spinning Mint #23c2a2 T-ring when running */}
+                            {(isWaiting || isRunning) && (
+                              <VflatPageProcessingOverlay state={isRunning ? "running" : "waiting"} />
+                            )}
+
+                            {/* Iconic vFlat [T] Badge in Top-Right corner (hidden during centered T-ring animation) */}
+                            {!isWaiting && !isRunning && !hasAnySelection && (
+                              <div className="absolute right-2 top-2 z-10 sm:right-2.5 sm:top-2.5">
+                                <VflatPageTBadge
+                                  state={p.has_text ? "done" : "unrecognized"}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setHighlightBoxes([]);
+                                    setViewerTab("text");
+                                    setOpenPageId(p.id);
+                                  }}
+                                />
+                              </div>
+                            )}
+
+                            {/* Exact vFlat Bottom-Right Circular Selection Checkbox (video 00:00–00:02) */}
+                            {!isWaiting && !isRunning && (
+                              <button
+                                type="button"
+                                aria-label={isSelected ? `إلغاء تحديد صفحة ${p.index}` : `تحديد صفحة ${p.index}`}
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  if (p.has_text) {
-                                    setOpenPageId(p.id);
-                                  } else {
-                                    setSelectedPageIds(new Set([p.id]));
-                                    openOcrModal("selected");
-                                  }
+                                  toggleSelectPage(p.id);
                                 }}
-                              />
-                            </div>
-
-                            {/* Always-available selection checkbox in Top-Left corner */}
-                            <button
-                              type="button"
-                              aria-label={isSelected ? `إلغاء تحديد صفحة ${p.index}` : `تحديد صفحة ${p.index}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                toggleSelectPage(p.id);
-                              }}
-                              className={`absolute left-2 top-2 z-10 flex h-6 w-6 items-center justify-center rounded-full border-2 shadow-xs transition sm:left-2.5 sm:top-2.5 ${
-                                isSelected
-                                  ? "border-[#23c2a2] bg-[#23c2a2] text-white opacity-100"
-                                  : hasAnySelection
-                                    ? "border-gray-300 bg-white/95 text-transparent opacity-100 hover:border-[#23c2a2]"
-                                    : "border-gray-300/90 bg-white/85 text-transparent opacity-85 hover:border-[#23c2a2] hover:opacity-100"
-                              }`}
-                            >
-                              <Check className="h-3.5 w-3.5" />
-                            </button>
-
-                            {/* Subtle spinner in bottom-left while enhancing/OCR'ing */}
-                            {(p.status === "processing" || p.status === "pending") && (
-                              <span className="absolute bottom-2 left-2 rounded-full bg-white/90 p-1 shadow-xs">
-                                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#23c2a2]" />
-                              </span>
+                                className={`absolute bottom-2 right-2 z-20 flex h-6 w-6 items-center justify-center rounded-full border-2 shadow-xs transition sm:bottom-2.5 sm:right-2.5 ${
+                                  isSelected
+                                    ? "border-[#23c2a2] bg-[#23c2a2] text-white opacity-100"
+                                    : hasAnySelection
+                                      ? "border-gray-300 bg-white/95 text-transparent opacity-100 hover:border-[#23c2a2]"
+                                      : "border-gray-300/85 bg-white/85 text-transparent opacity-75 group-hover:opacity-100 hover:border-[#23c2a2]"
+                                }`}
+                              >
+                                <Check className="h-3.5 w-3.5 stroke-[2.8]" />
+                              </button>
                             )}
                           </div>
 
@@ -1063,239 +1191,423 @@ function StudioInner({ id }: { id: string }) {
         </div>
       </nav>
 
-      {/* ---------- Single-Page Inspector Modal (Before/After + Extracted Text) ---------- */}
-      {openPageId && (
-        <div className="fixed inset-0 z-50 flex flex-col bg-white animate-fade-up">
-          {/* Inspector Top Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-200 bg-white px-4 py-2.5">
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setOpenPageId(null)}
-                className="flex h-9 w-9 items-center justify-center rounded-full border border-gray-200 text-gray-700 hover:bg-gray-100"
-                title="العودة لشبكة الصفحات"
-              >
-                <ArrowRight className="h-4 w-4" />
-              </button>
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  disabled={openIdx <= 0}
-                  onClick={() => stepPage(-1)}
-                  className="rounded-full p-1.5 hover:bg-gray-100 disabled:opacity-30"
-                >
-                  <ChevronRight className="h-5 w-5" />
-                </button>
-                <span className="px-1 text-sm font-bold tabular-nums">
-                  صفحة {detail?.index ?? openIdx + 1} / {pages.length}
-                </span>
-                <button
-                  type="button"
-                  disabled={openIdx < 0 || openIdx >= pages.length - 1}
-                  onClick={() => stepPage(1)}
-                  className="rounded-full p-1.5 hover:bg-gray-100 disabled:opacity-30"
-                >
-                  <ChevronLeft className="h-5 w-5" />
-                </button>
-              </div>
-            </div>
-
-            {/* Before/After & Zoom controls */}
-            <div className="flex flex-wrap items-center gap-1.5">
-              <div className="inline-flex rounded-full bg-gray-100 p-1 text-xs font-bold">
-                {(
-                  [
-                    ["compare", "قبل / بعد"],
-                    ["clean", "بعد vFlat"],
-                    ["orig", "الأصل"],
-                  ] as const
-                ).map(([m, lbl]) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setViewMode(m)}
-                    className={`rounded-full px-3 py-1 transition ${
-                      viewMode === m ? "bg-white text-[#14171f] shadow-xs" : "text-gray-500"
-                    }`}
-                  >
-                    {lbl}
-                  </button>
-                ))}
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setShowOcrBoxes((v) => !v)}
-                className={`inline-flex items-center gap-1 rounded-full border px-3 py-1.5 text-xs font-bold ${
-                  showOcrBoxes
-                    ? "border-[#23c2a2] bg-[#ebfbf7] text-[#158d75]"
-                    : "border-gray-200 bg-white text-gray-600"
-                }`}
-              >
-                <Eye className="h-3.5 w-3.5" />
-                <span>السطور</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleRotateSingle}
-                className="inline-flex items-center gap-1 rounded-full border border-gray-200 bg-white px-3 py-1.5 text-xs font-bold text-gray-700 hover:bg-gray-50"
-              >
-                <RotateCw className="h-3.5 w-3.5" />
-                <span>تدوير</span>
-              </button>
-
-              <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => setShowPageEnhancePop((v) => !v)}
-                  className="inline-flex items-center gap-1 rounded-full border border-[#9feddb] bg-[#ebfbf7] px-3 py-1.5 text-xs font-bold text-[#158d75]"
-                >
-                  <Sparkles className="h-3.5 w-3.5" />
-                  <span>تحسين</span>
-                </button>
-                {showPageEnhancePop && (
-                  <div className="absolute left-0 top-10 z-30 w-60 space-y-3 rounded-2xl border border-gray-200 bg-white p-4 shadow-xl">
-                    <div className="text-xs font-bold">إعدادات هذه الصفحة</div>
-                    <select
-                      value={reColor}
-                      onChange={(e) => setReColor(e.target.value as ColorMode)}
-                      className="w-full rounded-xl border border-gray-200 bg-gray-50 px-2.5 py-1.5 text-xs font-semibold"
-                    >
-                      <option value="bw">أبيض وأسود ناصع للنص</option>
-                      <option value="color">ألوان محسّنة</option>
-                      <option value="gray">رمادي نظيف</option>
-                      <option value="original">الأصل</option>
-                    </select>
-                    <label className="flex items-center gap-2 text-xs font-semibold">
-                      <input
-                        type="checkbox"
-                        checked={reDewarp}
-                        onChange={(e) => setReDewarp(e.target.checked)}
-                        className="accent-[#23c2a2]"
-                      />
-                      <span>تسطيح التقوّس (UVDoc)</span>
-                    </label>
-                    <button
-                      type="button"
-                      disabled={reprocessing}
-                      onClick={handleReprocessSingle}
-                      className="btn-primary w-full !py-1.5 !text-xs"
-                    >
-                      {reprocessing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                      <span>تطبيق</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              <div className="hidden items-center gap-1 rounded-full border border-gray-200 px-2 py-1 text-xs sm:inline-flex">
-                <button type="button" onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.15).toFixed(2)))}>
-                  <ZoomOut className="h-3.5 w-3.5" />
-                </button>
-                <span className="w-10 text-center font-bold tabular-nums">{Math.round(zoom * 100)}%</span>
-                <button type="button" onClick={() => setZoom((z) => Math.min(2.2, +(z + 0.15).toFixed(2)))}>
-                  <ZoomIn className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            </div>
-
+      {/* ---------- Exact vFlat Dark Bottom Snackbar ("ابدأ التعرف على النص | X متبقية >") ---------- */}
+      {ocrStartBanner && (
+        <div className="fixed inset-x-0 bottom-[74px] z-50 bg-[#1a1d21] text-white shadow-xl animate-fade-up">
+          <div className="mx-auto flex max-w-3xl items-center justify-between px-4 py-3 text-sm">
+            <span className="font-bold">ابدأ التعرف على النص</span>
             <button
               type="button"
-              onClick={() => setOpenPageId(null)}
-              className="rounded-full bg-gray-100 px-3.5 py-1.5 text-xs font-bold text-gray-700 hover:bg-gray-200"
+              onClick={() => {
+                setOcrStartBanner(false);
+                refreshTokenUsage();
+                setTokenModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1 text-xs font-bold text-[#a3acb7] transition hover:text-white"
             >
-              إغلاق
+              <span className="tabular-nums">
+                {tokenUsage ? `${tokenUsage.remaining.toLocaleString("en-US")} توكن متبقية` : "عرض الرصيد"}
+              </span>
+              <ChevronLeft className="h-4 w-4" />
             </button>
           </div>
+        </div>
+      )}
 
-          {/* Inspector Split Body: Image Canvas + Extracted Text */}
-          <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-12">
-            <div className="min-h-0 overflow-hidden bg-[#f3f4f6] lg:col-span-7">
+      {/* ---------- Exact vFlat Single-Page Viewer (matches video 00:11–00:24 & attached PNG!) ---------- */}
+      {openPageId && (() => {
+        const livePage = pages.find((p) => p.id === openPageId) || detail;
+        const pageStatus = livePage?.status || "imported";
+        const isPageWaiting = pageStatus === "pending" || pageStatus === "ocr_pending";
+        const isPageRunning = pageStatus === "processing" || pageStatus === "ocr";
+        const pageHasText = Boolean(livePage?.has_text || detail?.has_text);
+        const pageNumber = detail?.index ?? (openIdx >= 0 ? openIdx + 1 : 1);
+
+        return (
+          <div className="fixed inset-0 z-40 flex flex-col bg-[#f5f6f8] animate-fade-up">
+            {/* Top vFlat Viewer Header */}
+            <div className="z-20 shrink-0 border-b border-[#eceeef] bg-white px-3 py-2.5 sm:px-5">
+              <div className="mx-auto flex max-w-6xl items-center justify-between gap-2">
+                {/* Right: Back arrow + Title & 1 / N counter */}
+                <div className="flex min-w-0 items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setOpenPageId(null)}
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[#14171f] hover:bg-gray-100"
+                    title="العودة لشبكة الصفحات"
+                  >
+                    <ArrowRight className="h-5 w-5" />
+                  </button>
+                  <div className="min-w-0">
+                    <div className="truncate text-[16px] font-bold text-[#14171f]">
+                      {doc?.title || "صفحة"}
+                    </div>
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-gray-500 tabular-nums">
+                      <button
+                        type="button"
+                        disabled={openIdx <= 0}
+                        onClick={() => stepPage(-1)}
+                        className="rounded p-0.5 hover:bg-gray-100 disabled:opacity-30"
+                        title="الصفحة السابقة"
+                      >
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                      <span>
+                        {pageNumber} / {pages.length}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={openIdx < 0 || openIdx >= pages.length - 1}
+                        onClick={() => stepPage(1)}
+                        className="rounded p-0.5 hover:bg-gray-100 disabled:opacity-30"
+                        title="الصفحة التالية"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Center/Left contextual image or text tools */}
+                <div className="flex items-center gap-1.5">
+                  {viewerTab === "image" && (
+                    <>
+                      <div className="hidden items-center rounded-full bg-gray-100 p-0.5 text-[11px] font-bold sm:inline-flex">
+                        {(
+                          [
+                            ["clean", "بعد vFlat"],
+                            ["compare", "قبل / بعد"],
+                            ["orig", "الأصل"],
+                          ] as const
+                        ).map(([m, lbl]) => (
+                          <button
+                            key={m}
+                            type="button"
+                            onClick={() => setViewMode(m)}
+                            className={`rounded-full px-2.5 py-1 transition ${
+                              viewMode === m ? "bg-white text-[#14171f] shadow-xs" : "text-gray-500"
+                            }`}
+                          >
+                            {lbl}
+                          </button>
+                        ))}
+                      </div>
+                      {pageHasText && (
+                        <button
+                          type="button"
+                          onClick={() => setShowOcrBoxes((v) => !v)}
+                          className={`hidden items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-bold md:inline-flex ${
+                            showOcrBoxes
+                              ? "border-[#23c2a2] bg-[#ebfbf7] text-[#158d75]"
+                              : "border-gray-200 bg-white text-gray-600"
+                          }`}
+                        >
+                          <Eye className="h-3.5 w-3.5" />
+                          <span>السطور</span>
+                        </button>
+                      )}
+                      <div className="hidden items-center gap-1 rounded-full border border-gray-200 bg-white px-2 py-1 text-[11px] sm:inline-flex">
+                        <button type="button" onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.15).toFixed(2)))}>
+                          <ZoomOut className="h-3.5 w-3.5" />
+                        </button>
+                        <span className="w-9 text-center font-bold tabular-nums">{Math.round(zoom * 100)}%</span>
+                        <button type="button" onClick={() => setZoom((z) => Math.min(2.2, +(z + 0.15).toFixed(2)))}>
+                          <ZoomIn className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </>
+                  )}
+
+                  {viewerTab === "text" && pageHasText && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setSplitCompare((v) => !v)}
+                        className={`hidden items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-bold lg:inline-flex ${
+                          splitCompare
+                            ? "border-[#23c2a2] bg-[#ebfbf7] text-[#158d75]"
+                            : "border-gray-200 bg-white text-gray-600"
+                        }`}
+                      >
+                        <Eye className="h-3.5 w-3.5" />
+                        <span>مقارنة مع الصورة</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard.writeText(draftText);
+                          setCopied(true);
+                          setTimeout(() => setCopied(false), 1800);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-full border border-gray-200 bg-white px-3 py-1.5 text-xs font-bold text-gray-700 hover:bg-gray-50"
+                      >
+                        {copied ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+                        <span>{copied ? "تم النسخ" : "نسخ"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingText || !detail}
+                        onClick={async () => {
+                          await handleSaveText();
+                          setTextDirty(false);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-full bg-[#23c2a2] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-[#1aa88b]"
+                      >
+                        {savingText ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                        <span>حفظ</span>
+                      </button>
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setApiKeysOpen(true)}
+                    title="إدارة مفاتيح API"
+                    className="flex h-9 w-9 items-center justify-center rounded-full text-[#1cad90] hover:bg-gray-100"
+                  >
+                    <KeyRound className="h-4.5 w-4.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Main Viewer Canvas (Image or Text — crisp vFlat full-canvas presentation) */}
+            <div className="relative min-h-0 flex-1 overflow-hidden">
               {loadingDetail || !detail ? (
                 <div className="flex h-full items-center justify-center">
                   <Loader2 className="h-8 w-8 animate-spin text-[#23c2a2]" />
                 </div>
-              ) : (
-                <BeforeAfterSlider
-                  origUrl={pageImageUrl(detail.id, "orig", imgBust)}
-                  cleanUrl={pageImageUrl(detail.id, "clean", imgBust)}
-                  hasClean={detail.has_clean}
-                  viewMode={viewMode}
-                  showOcrBoxes={showOcrBoxes}
-                  lines={detail.lines || []}
-                  highlightBoxes={highlightBoxes}
-                  activeLineIndex={activeLineIdx}
-                  onSelectLine={(idx) => setActiveLineIdx(idx)}
-                  zoom={zoom}
-                />
-              )}
-            </div>
+              ) : viewerTab === "text" && pageHasText ? (
+                <div
+                  className={`grid h-full min-h-0 ${
+                    splitCompare ? "grid-cols-1 lg:grid-cols-12" : "grid-cols-1"
+                  }`}
+                >
+                  {splitCompare && (
+                    <div className="hidden min-h-0 overflow-hidden border-l border-gray-200 bg-[#f3f4f6] lg:col-span-6 lg:block">
+                      <BeforeAfterSlider
+                        origUrl={pageImageUrl(detail.id, "orig", imgBust)}
+                        cleanUrl={pageImageUrl(detail.id, "clean", imgBust)}
+                        hasClean={detail.has_clean}
+                        viewMode={viewMode}
+                        showOcrBoxes={showOcrBoxes}
+                        lines={detail.lines || []}
+                        highlightBoxes={highlightBoxes}
+                        activeLineIndex={activeLineIdx}
+                        onSelectLine={(idx) => setActiveLineIdx(idx)}
+                        zoom={zoom}
+                      />
+                    </div>
+                  )}
 
-            <div className="flex min-h-0 flex-col border-t border-gray-200 bg-white p-4 lg:col-span-5 lg:border-r lg:border-t-0">
-              <div className="mb-3 flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <VflatPageTBadge state={detail?.has_text ? "done" : "unrecognized"} />
-                  <span className="text-sm font-bold">النص المستخرج للصفحة</span>
-                  {typeof detail?.timings?.tokens === "number" && detail.timings.tokens > 0 && (
-                    <span className="rounded-full bg-[#ebfbf7] px-2 py-0.5 text-[10px] font-bold tabular-nums text-[#158d75]">
-                      {detail.timings.tokens.toLocaleString("en-US")} توكن
-                    </span>
+                  <div
+                    className={`flex min-h-0 flex-col overflow-y-auto px-4 pt-5 pb-32 sm:px-6 ${
+                      splitCompare ? "lg:col-span-6" : ""
+                    }`}
+                  >
+                    <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col rounded-3xl border border-gray-200/80 bg-white p-5 shadow-xs sm:p-7">
+                      <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 pb-3">
+                        <div className="flex items-center gap-2">
+                          <VflatPageTBadge state="done" />
+                          <span className="text-sm font-bold text-[#14171f]">
+                            النص المستخرج — صفحة {pageNumber}
+                          </span>
+                          {detail.ocr_engine && (
+                            <span className="rounded-full bg-gray-100 px-2 py-0.5 text-[10px] font-bold text-gray-600">
+                              {detail.ocr_engine}
+                            </span>
+                          )}
+                          {typeof detail.timings?.tokens === "number" && detail.timings.tokens > 0 && (
+                            <span className="rounded-full bg-[#ebfbf7] px-2 py-0.5 text-[10px] font-bold tabular-nums text-[#158d75]">
+                              {detail.timings.tokens.toLocaleString("en-US")} توكن
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleQuickSinglePageOcr(detail.id)}
+                          disabled={quickOcrBusy || isPageRunning || isPageWaiting}
+                          className="inline-flex items-center gap-1 rounded-full bg-gray-100 px-2.5 py-1 text-[11px] font-bold text-gray-600 hover:bg-[#ebfbf7] hover:text-[#158d75]"
+                        >
+                          <RefreshCw className="h-3 w-3" />
+                          <span>إعادة القراءة</span>
+                        </button>
+                      </div>
+
+                      <textarea
+                        dir="auto"
+                        value={draftText}
+                        onChange={(e) => {
+                          setDraftText(e.target.value);
+                          setTextDirty(true);
+                        }}
+                        placeholder="النص المستخرج..."
+                        className="min-h-[340px] flex-1 resize-none border-0 bg-transparent text-[15px] leading-9 text-[#14171f] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                /* Image mode OR unrecognized page when user tapped "[T!] نص" */
+                <div className="relative h-full w-full bg-[#f5f6f8] pb-24">
+                  <BeforeAfterSlider
+                    origUrl={pageImageUrl(detail.id, "orig", imgBust)}
+                    cleanUrl={pageImageUrl(detail.id, "clean", imgBust)}
+                    hasClean={detail.has_clean}
+                    viewMode={detail.has_clean ? viewMode : "orig"}
+                    showOcrBoxes={showOcrBoxes}
+                    lines={detail.lines || []}
+                    highlightBoxes={highlightBoxes}
+                    activeLineIndex={activeLineIdx}
+                    onSelectLine={(idx) => setActiveLineIdx(idx)}
+                    zoom={zoom}
+                  />
+
+                  {/* Side navigation chevrons on larger screens */}
+                  {openIdx > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => stepPage(-1)}
+                      aria-label="الصفحة السابقة"
+                      className="absolute right-4 top-1/2 z-20 hidden h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-white/90 text-[#14171f] shadow-md transition hover:bg-white sm:flex"
+                    >
+                      <ChevronRight className="h-6 w-6" />
+                    </button>
+                  )}
+                  {openIdx >= 0 && openIdx < pages.length - 1 && (
+                    <button
+                      type="button"
+                      onClick={() => stepPage(1)}
+                      aria-label="الصفحة التالية"
+                      className="absolute left-4 top-1/2 z-20 hidden h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-white/90 text-[#14171f] shadow-md transition hover:bg-white sm:flex"
+                    >
+                      <ChevronLeft className="h-6 w-6" />
+                    </button>
                   )}
                 </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      navigator.clipboard.writeText(draftText);
-                      setCopied(true);
-                      setTimeout(() => setCopied(false), 1800);
-                    }}
-                    className="btn-ghost !px-3 !py-1 !text-xs"
-                  >
-                    {copied ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
-                    <span>{copied ? "تم النسخ" : "نسخ"}</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={savingText || !detail}
-                    onClick={handleSaveText}
-                    className="rounded-full bg-[#23c2a2] px-3.5 py-1 text-xs font-bold text-white hover:bg-[#1aa88b]"
-                  >
-                    {savingText ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="inline h-3.5 w-3.5 ml-1" />}
-                    <span>حفظ</span>
-                  </button>
+              )}
+
+              {/* ---------- Floating Bottom Center Pill Stack (Exact vFlat Video & PNG!) ---------- */}
+              <div className="pointer-events-none absolute inset-x-0 bottom-4 z-30 flex flex-col items-center gap-2.5 px-4">
+                <div className="pointer-events-auto flex flex-col items-center gap-2.5">
+                  {isPageWaiting || isPageRunning ? (
+                    /* Video 00:11–00:14 & 00:16–00:24: "(⏳) العمل ينتظر | Cancel" or "(↻) العمل جاري | Cancel" */
+                    <VflatViewerWorkPill
+                      state={isPageRunning ? "running" : "waiting"}
+                      onCancel={() => handleCancelSinglePage(openPageId)}
+                      cancelling={cancellingPage}
+                    />
+                  ) : (
+                    <>
+                      {/* Video 00:15: White floating "[T] قم بتشغيل التعرف على النص" button when text isn't extracted yet */}
+                      {!pageHasText && viewerTab === "text" && (
+                        <VflatRunOcrFloatButton
+                          onClick={() => handleQuickSinglePageOcr(openPageId)}
+                          loading={quickOcrBusy}
+                        />
+                      )}
+
+                      {/* Attached PNG: Exact segmented "[ صورة | [T!] نص ]" pill */}
+                      <VflatViewerModePill
+                        mode={viewerTab}
+                        hasText={pageHasText}
+                        onChange={(next) => setViewerTab(next)}
+                      />
+                    </>
+                  )}
                 </div>
               </div>
 
-              {!detail?.has_text && (
-                <div className="mb-3 flex items-center justify-between rounded-2xl bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-800">
-                  <span>لم يُستخرج نص هذه الصفحة بعد</span>
+              {/* AI Enhance Popover anchored above bottom bar */}
+              {showPageEnhancePop && (
+                <div className="absolute bottom-4 left-4 z-40 w-64 space-y-3 rounded-2xl border border-gray-200 bg-white p-4 shadow-2xl animate-fade-up">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-[#14171f]">تصحيح المسح بالذكاء الاصطناعي</span>
+                    <button
+                      type="button"
+                      onClick={() => setShowPageEnhancePop(false)}
+                      className="rounded-full p-1 text-gray-400 hover:bg-gray-100"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <select
+                    value={reColor}
+                    onChange={(e) => setReColor(e.target.value as ColorMode)}
+                    className="w-full rounded-xl border border-gray-200 bg-gray-50 px-2.5 py-2 text-xs font-semibold"
+                  >
+                    <option value="bw">أبيض وأسود ناصع للنص</option>
+                    <option value="color">ألوان محسّنة</option>
+                    <option value="gray">رمادي نظيف</option>
+                    <option value="original">الأصل</option>
+                  </select>
+                  <label className="flex items-center gap-2 text-xs font-semibold text-gray-700">
+                    <input
+                      type="checkbox"
+                      checked={reDewarp}
+                      onChange={(e) => setReDewarp(e.target.checked)}
+                      className="accent-[#23c2a2]"
+                    />
+                    <span>تسطيح التقوّس (UVDoc)</span>
+                  </label>
                   <button
                     type="button"
-                    onClick={() => {
-                      if (detail) setSelectedPageIds(new Set([detail.id]));
-                      setOpenPageId(null);
-                      openOcrModal("selected");
-                    }}
-                    className="rounded-full bg-[#23c2a2] px-3 py-1 font-bold text-white"
+                    disabled={reprocessing}
+                    onClick={handleReprocessSingle}
+                    className="btn-primary w-full !py-2 !text-xs"
                   >
-                    استخراج النص الآن
+                    {reprocessing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    <span>تطبيق على هذه الصفحة</span>
                   </button>
                 </div>
               )}
-
-              <textarea
-                dir="auto"
-                value={draftText}
-                onChange={(e) => setDraftText(e.target.value)}
-                placeholder="سيظهر النص المستخرج هنا بعد الضغط على «نص» لاستخراجه، أو يمكنك كتابة/تعديل النص يدوياً..."
-                className="min-h-0 flex-1 resize-none rounded-2xl border border-gray-200 bg-gray-50/70 p-4 text-sm leading-8 focus:border-[#23c2a2] focus:bg-white focus:outline-none"
-              />
             </div>
+
+            {/* Exact vFlat 5-Item Bottom Action Bar inside Single-Page Viewer (video 00:11–00:24) */}
+            <nav className="z-20 shrink-0 border-t border-[#eaecef] bg-white">
+              <div className="mx-auto grid h-[74px] max-w-3xl grid-cols-5 items-center px-2">
+                <BottomAction
+                  icon={<RotateCw className="h-5 w-5" />}
+                  label="تدوير"
+                  onClick={handleRotateSingle}
+                />
+                <BottomAction
+                  icon={<Share2 className="h-5 w-5" />}
+                  label="مشاركة"
+                  onClick={() => {
+                    if (draftText.trim()) {
+                      navigator.clipboard.writeText(draftText);
+                      showToast("تم نسخ نص الصفحة");
+                    } else {
+                      router.push(`/studio/${id}/export`);
+                    }
+                  }}
+                />
+                <BottomAction
+                  icon={<VflatPdfIcon className="h-6 w-6" />}
+                  label="إنشاء PDF"
+                  highlight={Boolean(doc?.output_ready)}
+                  onClick={handleCreateOrDownloadPdf}
+                />
+                <BottomAction
+                  icon={<Sparkles className="h-5 w-5" />}
+                  label="تصحيح ذكي"
+                  highlight={showPageEnhancePop}
+                  onClick={() => setShowPageEnhancePop((v) => !v)}
+                />
+                <BottomAction
+                  icon={<MoreHorizontal className="h-6 w-6" />}
+                  label="أكثر"
+                  onClick={() => {
+                    setSelectedPageIds(new Set([openPageId]));
+                    openOcrModal("selected");
+                  }}
+                />
+              </div>
+            </nav>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* ---------- vFlat "نص" [T] OCR Bottom Sheet ---------- */}
       {ocrSheetOpen && (
