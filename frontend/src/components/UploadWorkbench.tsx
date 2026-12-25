@@ -52,6 +52,7 @@ import {
   useTokenUsage,
 } from "./TokenUsageWidget";
 import { ApiKeysModal, RetentionStorageCard } from "./ApiKeysModal";
+import { OcrModeCard } from "./OcrModeCard";
 
 const DOC_TYPES: {
   id: Exclude<PresetId, "custom">;
@@ -117,7 +118,7 @@ const DEFAULT_SETTINGS: ProcessingSettings = {
   deskew: true,
   remove_shadows: true,
   clean_borders: true,
-  ocr_engine: "surya",
+  ocr_engine: "gemini_hybrid",
   languages: ["ar", "en"],
   keep_digital_pages: true,
   auto_ocr: false,
@@ -662,21 +663,14 @@ export function UploadWorkbench() {
                     );
                   })}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSettingsSheetOpen(false);
-                    setApiKeysOpen(true);
-                  }}
-                  className="mt-2.5 flex w-full items-center justify-between rounded-xl border border-[#23c2a2]/40 bg-[#ebfbf7]/60 px-3.5 py-2.5 text-xs font-bold text-[#158d75] transition hover:bg-[#ebfbf7]"
-                >
-                  <span className="flex items-center gap-2">
-                    <KeyRound className="h-4 w-4" />
-                    <span>إضافة / إدارة مفاتيح API السحابية بأمان</span>
-                  </span>
-                  <span className="text-[11px] font-semibold">تشفير Fernet ←</span>
-                </button>
               </div>
+
+              <OcrModeCard
+                onModeChanged={() => {
+                  refreshEngines();
+                  showToast("تم تحديث وضع استخراج النصوص");
+                }}
+              />
 
               <div>
                 <p className="mb-2.5 text-xs font-bold text-gray-700">محرك استخراج النصوص (عربي + إنجليزي)</p>
@@ -684,8 +678,8 @@ export function UploadWorkbench() {
                   {(engines.length > 0
                     ? engines
                     : [
-                        { id: "surya" as OcrEngineId, name: "Surya (GPU محلي)", kind: "local" as const, available: true, description: "" },
-                        { id: "qari_hybrid" as OcrEngineId, name: "Qari + Surya (أعلى دقة)", kind: "local" as const, available: true, description: "" },
+                        { id: "gemini_hybrid" as OcrEngineId, name: "Gemini API (الأفضل للعربي)", kind: "cloud" as const, available: false, description: "" },
+                        { id: "google_vision" as OcrEngineId, name: "Google Cloud Vision", kind: "cloud" as const, available: false, description: "" },
                       ]
                   ).map((eng) => {
                     const active = settings.ocr_engine === eng.id;

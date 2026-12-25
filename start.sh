@@ -24,17 +24,20 @@ for name in api worker web; do
   fi
 done
 
+WORKER_MODE="${VFLATE_WORKER_MODE:-vps}"
+CPU_THREADS="${VFLATE_CPU_THREADS:-1}"
+
 echo "Starting FastAPI backend on http://127.0.0.1:8000 ..."
 (
   cd "$ROOT/backend"
-  nohup "$PY" -m uvicorn app.main:app --host 0.0.0.0 --port 8000 > "$LOG_DIR/api.log" 2>&1 &
+  nohup "$PY" -m uvicorn app.main:app --host 127.0.0.1 --port 8000 > "$LOG_DIR/api.log" 2>&1 &
   echo $! > "$LOG_DIR/api.pid"
 )
 
-echo "Starting Background Worker (CPU + Cloud) ..."
+echo "Starting Background Worker (mode=$WORKER_MODE, cpu-threads=$CPU_THREADS) ..."
 (
   cd "$ROOT/backend"
-  nohup "$PY" -m app.worker --mode all > "$LOG_DIR/worker.log" 2>&1 &
+  nohup "$PY" -m app.worker --mode "$WORKER_MODE" --cpu-threads "$CPU_THREADS" > "$LOG_DIR/worker.log" 2>&1 &
   echo $! > "$LOG_DIR/worker.pid"
 )
 

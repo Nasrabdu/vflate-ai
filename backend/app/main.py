@@ -10,8 +10,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .config import get_settings
 from .db import SessionLocal, init_db
-from .routers import api_keys, documents, events, exports, maintenance, pages, search, uploads, usage
-from .secrets import get_azure_docintel_credentials, get_gemini_api_key, get_google_vision_api_key
+from .routers import api_keys, documents, events, exports, maintenance, pages, remote_gpu, search, uploads, usage
+from .secrets import get_azure_docintel_credentials, get_gemini_api_key, get_google_vision_api_key, get_ocr_mode
 from .services.retention import cleanup_expired_storage
 
 log = logging.getLogger(__name__)
@@ -69,6 +69,7 @@ for r in (
     usage.router,
     api_keys.router,
     maintenance.router,
+    remote_gpu.router,
 ):
     app.include_router(r)
 
@@ -80,12 +81,14 @@ def health():
 
 @app.get("/api/v1/engines")
 def engines():
-    """OCR engines and whether local models / cloud API keys are ready."""
+    """OCR engines and whether local models / remote local-GPU bridge / cloud API keys are ready."""
     import importlib.util
 
-    has_surya = importlib.util.find_spec("surya") is not None
+    mode = get_ocr_mode()
+    has_surya_local = importlib.util.find_spec("surya") is not None
     has_transformers = importlib.util.find_spec("transformers") is not None
     has_torch = importlib.util.find_spec("torch") is not None
+    has_qari_local = has_transformers and has_torch
     gpu_name = None
     if has_torch:
         try:
@@ -96,50 +99,90 @@ def engines():
         except Exception:  # noqa: BLE001
             pass
 
+    remote_workers = remote_gpu.get_active_remote_gpu_workers()
+    remote_has_surya = any("surya" in w["engines"] for w in remote_workers)
+    remote_has_qari = any("qari_hybrid" in w["engines"] for w in remote_workers)
+    remote_gpu_names = [w["gpu_name"] for w in remote_workers if w.get("gpu_name")]
+
     az_ep, az_key = get_azure_docintel_credentials()
 
+    cloud_engines = [
+        {
+            "id": "gemini_hybrid",
+            "name": "Gemini API (الأفضل للعربي)",
+            "kind": "cloud",
+            "available": bool(get_gemini_api_key()),
+            "description": "استخراج سحابي عالي الدقة للعربية والإنجليزية مع توفير التوكن وتجميع الصفحات",
+        },
+        {
+            "id": "google_vision",
+            "name": "Google Cloud Vision",
+            "kind": "cloud",
+            "available": bool(get_google_vision_api_key()),
+            "description": "سحابي سريع جداً مع صناديق كلمات دقيقة للعربية والإنجليزية",
+        },
+        {
+            "id": "azure_read",
+            "name": "Azure Document Intelligence",
+            "kind": "cloud",
+            "available": bool(az_ep and az_key),
+            "description": "سحابي ممتاز للمستندات العربية والجداول مع صناديق كلمات",
+        },
+    ]
+
+    local_engines = [
+        {
+            "id": "surya",
+            "name": (
+                "Surya (GPU محلي مرتبط)"
+                if (not has_surya_local and remote_has_surya)
+                else "Surya (GPU محلي)"
+            ),
+            "kind": "local",
+            "available": has_surya_local or remote_has_surya,
+            "via_remote": bool(not has_surya_local and remote_has_surya),
+            "description": (
+                f"يعمل عبر جهازك المحلي المتصل ({remote_gpu_names[0]})"
+                if (not has_surya_local and remote_has_surya and remote_gpu_names)
+                else "سريع ودقيق للعربية والإنجليزية مع ترتيب القراءة وصناديق السطور"
+            ),
+        },
+        {
+            "id": "qari_hybrid",
+            "name": (
+                "Qari + Surya (GPU محلي مرتبط)"
+                if (not has_qari_local and remote_has_qari)
+                else "Qari OCR + Surya (أعلى دقة عربية)"
+            ),
+            "kind": "local",
+            "available": has_qari_local or remote_has_qari,
+            "via_remote": bool(not has_qari_local and remote_has_qari),
+            "description": (
+                f"كشف وقراءة بنموذج Qari عبر جهازك المحلي المتصل ({remote_gpu_names[0]})"
+                if (not has_qari_local and remote_has_qari and remote_gpu_names)
+                else "كشف السطور بـ Surya وقراءتها بنموذج Qari المتخصص بالعربية والتشكيل"
+            ),
+        },
+    ]
+
+    # In cloud_only mode, expose ONLY Cloud API engines; in hybrid mode expose both Cloud + Local GPU
+    if mode == "cloud_only":
+        engine_list = cloud_engines
+    else:
+        engine_list = (local_engines + cloud_engines) if (has_surya_local or remote_has_surya) else (cloud_engines + local_engines)
+
     return {
+        "ocr_mode": mode,
         "limits": {
             "max_pages": settings.max_pages,
             "max_upload_mb": settings.max_upload_mb,
             "retention_hours": settings.document_ttl_hours,
         },
-        "hardware": {"cuda": bool(gpu_name), "gpu_name": gpu_name},
-        "engines": [
-            {
-                "id": "surya",
-                "name": "Surya (GPU محلي)",
-                "kind": "local",
-                "available": has_surya,
-                "description": "سريع ودقيق للعربية والإنجليزية مع ترتيب القراءة وصناديق السطور",
-            },
-            {
-                "id": "qari_hybrid",
-                "name": "Qari OCR + Surya (أعلى دقة عربية)",
-                "kind": "local",
-                "available": has_transformers and has_torch,
-                "description": "كشف السطور بـ Surya وقراءتها بنموذج Qari المتخصص بالعربية والتشكيل",
-            },
-            {
-                "id": "google_vision",
-                "name": "Google Cloud Vision",
-                "kind": "cloud",
-                "available": bool(get_google_vision_api_key()),
-                "description": "سحابي سريع جداً مع صناديق كلمات دقيقة للعربية والإنجليزية",
-            },
-            {
-                "id": "azure_read",
-                "name": "Azure Document Intelligence",
-                "kind": "cloud",
-                "available": bool(az_ep and az_key),
-                "description": "سحابي ممتاز للمستندات العربية مع صناديق كلمات",
-            },
-            {
-                "id": "gemini_hybrid",
-                "name": "Gemini + Surya",
-                "kind": "cloud",
-                "available": bool(get_gemini_api_key()),
-                "description": "كشف السطور محلياً وقراءتها بنموذج Gemini بدقة عالية",
-            },
-        ],
+        "hardware": {
+            "cuda": bool(gpu_name),
+            "gpu_name": gpu_name,
+            "remote_gpu_connected": bool(remote_workers),
+            "remote_workers": remote_workers,
+        },
+        "engines": engine_list,
     }

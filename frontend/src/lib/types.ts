@@ -28,16 +28,54 @@ export interface ProcessingSettings {
   ocr_batch_size?: number;
 }
 
+export type OcrMode = "cloud_only" | "hybrid";
+
+export interface RemoteGpuWorker {
+  worker_id: string;
+  hostname: string;
+  gpu_name: string;
+  engines: OcrEngineId[];
+  tasks_completed: number;
+  last_seen_seconds_ago: number;
+}
+
+export interface SystemOcrModeStatus {
+  mode: OcrMode;
+  env_default: OcrMode;
+  local_gpu: {
+    surya: boolean;
+    qari_hybrid: boolean;
+    cuda: boolean;
+    gpu_name: string | null;
+  };
+  remote_gpu: {
+    connected: boolean;
+    workers: RemoteGpuWorker[];
+    token_configured: boolean;
+    token_source: "saved" | "env" | "none";
+    masked_token: string;
+    token_updated_at: string | null;
+  };
+}
+
 export interface EngineInfo {
   id: OcrEngineId;
   name: string;
   kind: "local" | "cloud";
   available: boolean;
+  via_remote?: boolean;
   description: string;
 }
 
 export interface EnginesResponse {
+  ocr_mode?: OcrMode;
   limits: { max_pages: number; max_upload_mb: number; retention_hours?: number };
+  hardware?: {
+    cuda: boolean;
+    gpu_name: string | null;
+    remote_gpu_connected?: boolean;
+    remote_workers?: RemoteGpuWorker[];
+  };
   engines: EngineInfo[];
 }
 

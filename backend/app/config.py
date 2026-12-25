@@ -38,7 +38,12 @@ class Settings(BaseSettings):
     gpu_batch_pages: int = 4  # pages claimed together by a GPU OCR worker
     cloud_concurrency: int = 6
 
-    # --- Models (local GPU) ---
+    # --- Models / OCR execution mode ---
+    # cloud_only: VPS API-only mode (Gemini / Google Vision / Azure only)
+    # hybrid: Cloud APIs + local GPU engines (either directly installed or via remote GPU bridge)
+    ocr_mode: str = "hybrid"  # cloud_only | hybrid
+    remote_gpu_token: str = ""
+    remote_gpu_ttl_seconds: int = 45
     device: str = "auto"  # auto | cuda | cpu
     enable_dewarp: bool = True
     qari_model_id: str = "NAMAA-Space/Qari-OCR-v0.3-VL-2B-Instruct"

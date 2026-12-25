@@ -40,6 +40,7 @@ import {
 } from "lucide-react";
 import { BeforeAfterSlider } from "@/components/BeforeAfterSlider";
 import { ApiKeysModal, RetentionStorageCard } from "@/components/ApiKeysModal";
+import { OcrModeCard } from "@/components/OcrModeCard";
 import {
   SmartOcrSaverPanel,
   TokenOptionRow,
@@ -140,7 +141,7 @@ function StudioInner({ id }: { id: string }) {
   const [apiKeysOpen, setApiKeysOpen] = useState(false);
   const [jumpModalOpen, setJumpModalOpen] = useState(false);
   const [jumpInput, setJumpInput] = useState("");
-  const [ocrEnginePick, setOcrEnginePick] = useState<OcrEngineId>("surya");
+  const [ocrEnginePick, setOcrEnginePick] = useState<OcrEngineId>("gemini_hybrid");
   const [ocrScope, setOcrScope] = useState<"selected" | "unrecognized" | "all">("unrecognized");
   const [rangeOpen, setRangeOpen] = useState(false);
   const [rangeFrom, setRangeFrom] = useState("1");
@@ -1692,7 +1693,13 @@ function StudioInner({ id }: { id: string }) {
               </div>
 
               <div>
-                <div className="mb-2 flex items-center justify-between">
+                <OcrModeCard
+                  onModeChanged={() => {
+                    refreshEngines();
+                    showToast("تم تحديث وضع استخراج النصوص");
+                  }}
+                />
+                <div className="mb-2 mt-3 flex items-center justify-between">
                   <p className="text-xs font-bold text-gray-700">اختر محرك القراءة (عربي + إنجليزي)</p>
                   <button
                     type="button"

@@ -9,6 +9,7 @@ from ..secrets import (
     get_azure_docintel_credentials,
     get_gemini_api_key,
     get_google_vision_api_key,
+    get_ocr_mode,
 )
 from .base import OCRResult
 from .cloud_providers import recognize_azure_read, recognize_gemini_batch, recognize_google_vision
@@ -23,10 +24,18 @@ def queue_for_engine(engine: str) -> str:
 
 
 def is_engine_available(engine: str) -> bool:
-    if engine == "surya":
-        return importlib.util.find_spec("surya") is not None
-    if engine == "qari_hybrid":
-        return importlib.util.find_spec("transformers") is not None and importlib.util.find_spec("torch") is not None
+    mode = get_ocr_mode()
+    if engine in ("surya", "qari_hybrid"):
+        if mode == "cloud_only":
+            return False
+        from ..routers.remote_gpu import remote_gpu_supports
+
+        if engine == "surya":
+            return (importlib.util.find_spec("surya") is not None) or remote_gpu_supports("surya")
+        return (
+            importlib.util.find_spec("transformers") is not None
+            and importlib.util.find_spec("torch") is not None
+        ) or remote_gpu_supports("qari_hybrid")
     if engine == "google_vision":
         return bool(get_google_vision_api_key())
     if engine == "azure_read":
@@ -40,7 +49,13 @@ def is_engine_available(engine: str) -> bool:
 def first_available_engine(preferred: str = "surya") -> str | None:
     if is_engine_available(preferred):
         return preferred
-    for cand in ("surya", "gemini_hybrid", "google_vision", "azure_read", "qari_hybrid"):
+    mode = get_ocr_mode()
+    order = (
+        ("gemini_hybrid", "google_vision", "azure_read")
+        if mode == "cloud_only"
+        else ("surya", "gemini_hybrid", "google_vision", "azure_read", "qari_hybrid")
+    )
+    for cand in order:
         if is_engine_available(cand):
             return cand
     return None

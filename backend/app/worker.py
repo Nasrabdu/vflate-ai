@@ -642,8 +642,13 @@ def reaper_loop() -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Vflate PDF Studio Worker")
-    parser.add_argument("--mode", choices=["all", "cpu", "gpu", "cloud"], default="all")
-    parser.add_argument("--cpu-threads", type=int, default=max(2, min(4, (os.cpu_count() or 4) // 2)))
+    parser.add_argument(
+        "--mode",
+        choices=["all", "vps", "cpu", "gpu", "cloud"],
+        default="all",
+        help="vps = cpu + cloud + reaper (leaves gpu queue for optional remote local-GPU bridge)",
+    )
+    parser.add_argument("--cpu-threads", type=int, default=max(1, min(4, (os.cpu_count() or 2) // 2)))
     args = parser.parse_args()
 
     init_db()
@@ -657,12 +662,12 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _sig)
 
     threads: list[threading.Thread] = [threading.Thread(target=reaper_loop, name="reaper", daemon=True)]
-    if args.mode in ("all", "cpu"):
+    if args.mode in ("all", "vps", "cpu"):
         for i in range(args.cpu_threads):
             threads.append(threading.Thread(target=cpu_loop, args=(f"{host}-cpu-{i}",), name=f"cpu-{i}", daemon=True))
     if args.mode in ("all", "gpu"):
         threads.append(threading.Thread(target=gpu_loop, args=(f"{host}-gpu-0",), name="gpu-0", daemon=True))
-    if args.mode in ("all", "cloud"):
+    if args.mode in ("all", "vps", "cloud"):
         threads.append(threading.Thread(target=cloud_loop, args=(f"{host}-cloud-0",), name="cloud-0", daemon=True))
 
     for th in threads:

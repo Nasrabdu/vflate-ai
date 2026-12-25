@@ -185,11 +185,25 @@ def run_ocr_on_document(doc_id: str, body: RunOcrIn, db: Session = Depends(get_d
     """Triggered by the vFlat [T] 'نص' action bar button to recognize text across pages."""
     d = get_doc_or_404(db, doc_id)
     doc_s = dict(d.settings or {})
-    engine = body.ocr_engine or doc_s.get("ocr_engine", "surya")
+    from ..secrets import get_ocr_mode
+
+    mode = get_ocr_mode(db=db)
+    default_eng = "gemini_hybrid" if mode == "cloud_only" else "surya"
+    engine = body.ocr_engine or doc_s.get("ocr_engine") or default_eng
     if not is_engine_available(engine):
+        if engine in ("surya", "qari_hybrid"):
+            if mode == "cloud_only":
+                raise HTTPException(
+                    422,
+                    f"الخادم يعمل بوضع API فقط حالياً — اختر محركاً سحابياً (Gemini / Vision / Azure) أو فعّل الوضع الهجين (محلي + API) من الإعدادات واربط جهازك المحلي.",
+                )
+            raise HTTPException(
+                422,
+                f"محرك القراءة المحلي ({engine}) غير متصل — شغّل جسر GPU المحلي عبر connect_local_gpu.ps1 أو ثبّت النماذج المحلية، أو استخدم محرك API سحابي.",
+            )
         raise HTTPException(
             422,
-            f"محرك القراءة ({engine}) غير مفعّل بعد — شغّل backend\\install_gpu_models.ps1 أو أضف مفتاح API في backend/.env",
+            f"محرك القراءة السحابي ({engine}) غير مفعّل بعد — أضف مفتاح API من خيار «مفاتيح API» في الواجهة.",
         )
     doc_s["ocr_engine"] = engine
     doc_s["auto_ocr"] = True

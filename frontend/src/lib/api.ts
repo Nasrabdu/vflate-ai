@@ -5,12 +5,14 @@ import type {
   EnginesResponse,
   ExportOut,
   OcrEngineId,
+  OcrMode,
   PageDetail,
   PageOut,
   ProcessingSettings,
   SearchResponse,
   StorageCleanupResult,
   StorageStatus,
+  SystemOcrModeStatus,
   TokenUsageSummary,
 } from "./types";
 
@@ -167,6 +169,17 @@ export const api = {
 
   getStorageStatus: () => req<StorageStatus>("/api/v1/storage/status"),
   cleanupStorage: () => req<StorageCleanupResult>("/api/v1/storage/cleanup", { method: "POST" }),
+
+  getOcrMode: () => req<SystemOcrModeStatus>("/api/v1/system/ocr-mode"),
+  setOcrMode: (mode: OcrMode) =>
+    req<SystemOcrModeStatus>("/api/v1/system/ocr-mode", {
+      method: "PUT",
+      body: JSON.stringify({ mode }),
+    }),
+  rotateRemoteGpuToken: () =>
+    req<{ token: string; status: SystemOcrModeStatus }>("/api/v1/system/remote-gpu-token/rotate", {
+      method: "POST",
+    }),
 };
 
 /**

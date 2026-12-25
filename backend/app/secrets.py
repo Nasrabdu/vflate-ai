@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import secrets as py_secrets
 import threading
 from pathlib import Path
 
@@ -220,3 +221,44 @@ def get_azure_docintel_credentials(db: Session | None = None) -> tuple[str, str]
     except Exception:  # noqa: BLE001
         endpoint = s.azure_docintel_endpoint
     return (endpoint or "").strip().rstrip("/"), key
+
+
+VALID_OCR_MODES = ("cloud_only", "hybrid")
+
+
+def _normalize_ocr_mode(raw: str | None) -> str:
+    val = (raw or "").strip().lower()
+    return val if val in VALID_OCR_MODES else "hybrid"
+
+
+def get_ocr_mode(db: Session | None = None) -> str:
+    """Resolve effective OCR execution mode: 'cloud_only' (API-only) or 'hybrid' (Local GPU + API)."""
+    default = _normalize_ocr_mode(get_settings().ocr_mode)
+    try:
+        if db is not None:
+            saved = get_plain_setting(db, "ocr_mode", "")
+        else:
+            with SessionLocal() as sdb:
+                saved = get_plain_setting(sdb, "ocr_mode", "")
+        if saved in VALID_OCR_MODES:
+            return saved
+    except Exception:  # noqa: BLE001
+        pass
+    return default
+
+
+def set_ocr_mode(db: Session, mode: str) -> str:
+    clean = _normalize_ocr_mode(mode)
+    set_plain_setting(db, "ocr_mode", clean)
+    return clean
+
+
+def get_remote_gpu_token(db: Session | None = None) -> str:
+    val, _, _ = resolve_secret("remote_gpu_token", get_settings().remote_gpu_token, db=db)
+    return val
+
+
+def rotate_remote_gpu_token(db: Session) -> str:
+    token = "vflate_gpu_" + py_secrets.token_urlsafe(28)
+    set_secret(db, "remote_gpu_token", token)
+    return token
