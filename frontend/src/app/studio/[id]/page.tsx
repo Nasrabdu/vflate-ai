@@ -141,7 +141,7 @@ function StudioInner({ id }: { id: string }) {
   const [apiKeysOpen, setApiKeysOpen] = useState(false);
   const [jumpModalOpen, setJumpModalOpen] = useState(false);
   const [jumpInput, setJumpInput] = useState("");
-  const [ocrEnginePick, setOcrEnginePick] = useState<OcrEngineId>("gemini_hybrid");
+  const [ocrEnginePick, setOcrEnginePick] = useState<OcrEngineId>("mistral_ocr");
   const [ocrScope, setOcrScope] = useState<"selected" | "unrecognized" | "all">("unrecognized");
   const [rangeOpen, setRangeOpen] = useState(false);
   const [rangeFrom, setRangeFrom] = useState("1");
@@ -1765,7 +1765,7 @@ function StudioInner({ id }: { id: string }) {
                 </div>
               )}
 
-              {ocrEnginePick === "gemini_hybrid" && (
+              {(ocrEnginePick === "gemini_hybrid" || ocrEnginePick === "openrouter") && (
                 <SmartOcrSaverPanel
                   tokenSaver={tokenSaver}
                   textOnly={textOnly}

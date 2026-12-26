@@ -119,7 +119,7 @@ const DEFAULT_SETTINGS: ProcessingSettings = {
   deskew: true,
   remove_shadows: true,
   clean_borders: true,
-  ocr_engine: "gemini_hybrid",
+  ocr_engine: "mistral_ocr",
   languages: ["ar", "en"],
   keep_digital_pages: true,
   auto_ocr: false,
@@ -679,8 +679,9 @@ export function UploadWorkbench() {
                   {(engines.length > 0
                     ? engines
                     : [
-                        { id: "gemini_hybrid" as OcrEngineId, name: "Gemini API (الأفضل للعربي)", kind: "cloud" as const, available: false, description: "" },
-                        { id: "google_vision" as OcrEngineId, name: "Google Cloud Vision", kind: "cloud" as const, available: false, description: "" },
+                        { id: "mistral_ocr" as OcrEngineId, name: "Mistral OCR (ممتاز للعربي)", kind: "cloud" as const, available: false, description: "" },
+                        { id: "openrouter" as OcrEngineId, name: "OpenRouter (Gemini / Qwen)", kind: "cloud" as const, available: false, description: "" },
+                        { id: "gemini_hybrid" as OcrEngineId, name: "Gemini API", kind: "cloud" as const, available: false, description: "" },
                       ]
                   ).map((eng) => {
                     const active = settings.ocr_engine === eng.id;
@@ -754,7 +755,7 @@ export function UploadWorkbench() {
                 </button>
               </div>
 
-              {settings.ocr_engine === "gemini_hybrid" && (
+              {(settings.ocr_engine === "gemini_hybrid" || settings.ocr_engine === "openrouter") && (
                 <SmartOcrSaverPanel
                   tokenSaver={Boolean(settings.token_saver ?? true)}
                   textOnly={Boolean(settings.text_only ?? false)}

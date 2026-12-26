@@ -12,11 +12,17 @@ from ..config import get_settings
 from ..db import get_db
 from ..secrets import (
     GEMINI_MODELS,
+    MISTRAL_OCR_MODELS,
+    OPENROUTER_MODELS,
     delete_secret,
     get_azure_docintel_credentials,
     get_gemini_api_key,
     get_gemini_model,
     get_google_vision_api_key,
+    get_mistral_api_key,
+    get_mistral_ocr_model,
+    get_openrouter_api_key,
+    get_openrouter_model,
     mask_secret,
     resolve_secret,
     set_plain_setting,
@@ -24,7 +30,7 @@ from ..secrets import (
 )
 
 router = APIRouter(prefix="/api/v1/api-keys", tags=["api-keys"])
-ProviderId = Literal["gemini", "google_vision", "azure_read"]
+ProviderId = Literal["mistral_ocr", "openrouter", "gemini", "google_vision", "azure_read"]
 
 
 class SaveApiKeyIn(BaseModel):
@@ -47,6 +53,8 @@ def _no_store(response: Response) -> None:
 
 def _build_status(db: Session) -> dict:
     s = get_settings()
+    mis_val, mis_src, mis_upd = resolve_secret("mistral_api_key", s.mistral_api_key, db=db)
+    or_val, or_src, or_upd = resolve_secret("openrouter_api_key", s.openrouter_api_key, db=db)
     gem_val, gem_src, gem_upd = resolve_secret("gemini_api_key", s.gemini_api_key, db=db)
     gv_val, gv_src, gv_upd = resolve_secret("google_vision_api_key", s.google_vision_api_key, db=db)
     az_key, az_src, az_upd = resolve_secret("azure_docintel_key", s.azure_docintel_key, db=db)
@@ -56,7 +64,23 @@ def _build_status(db: Session) -> dict:
         "encrypted_at_rest": True,
         "encryption_alg": "Fernet (AES-128 + HMAC-SHA256)",
         "gemini_models": GEMINI_MODELS,
+        "mistral_models": MISTRAL_OCR_MODELS,
+        "openrouter_models": OPENROUTER_MODELS,
         "providers": {
+            "mistral_ocr": {
+                "configured": bool(mis_val),
+                "source": mis_src,
+                "masked_key": mask_secret(mis_val),
+                "model": get_mistral_ocr_model(db=db),
+                "updated_at": mis_upd,
+            },
+            "openrouter": {
+                "configured": bool(or_val),
+                "source": or_src,
+                "masked_key": mask_secret(or_val),
+                "model": get_openrouter_model(db=db),
+                "updated_at": or_upd,
+            },
             "gemini": {
                 "configured": bool(gem_val),
                 "source": gem_src,
@@ -170,6 +194,52 @@ def _verify_gemini(api_key: str, model: str) -> tuple[bool, str]:
         return False, f"تعذّر الاتصال بخادم Gemini: {type(e).__name__}"
 
 
+def _verify_mistral(api_key: str) -> tuple[bool, str]:
+    key = api_key.strip()
+    if not key:
+        return False, "لم يتم إدخال مفتاح Mistral API."
+    url = "https://api.mistral.ai/v1/models"
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.get(url, headers={"Authorization": f"Bearer {key}"})
+        if resp.status_code == 200:
+            data = resp.json()
+            ids = {str(m.get("id") or "") for m in (data.get("data") or []) if isinstance(m, dict)}
+            has_ocr = any("ocr" in mid for mid in ids)
+            if has_ocr:
+                return True, "مفتاح Mistral OCR صالح ومتصل بنجاح من سيرفرك في أوروبا (0 توكن للاختبار)."
+            return True, "مفتاح Mistral API صالح ومتصل بنجاح (0 توكن للاختبار)."
+        if resp.status_code in (401, 403):
+            return False, "مفتاح Mistral API غير صالح أو تم إلغاؤه."
+        return False, f"استجابة غير متوقعة من Mistral (HTTP {resp.status_code})."
+    except httpx.TimeoutException:
+        return False, "انتهت مهلة الاتصال بخادم Mistral — تحقق من الإنترنت."
+    except Exception as e:  # noqa: BLE001
+        return False, f"تعذّر الاتصال بخادم Mistral: {type(e).__name__}"
+
+
+def _verify_openrouter(api_key: str, model: str) -> tuple[bool, str]:
+    key = api_key.strip()
+    if not key:
+        return False, "لم يتم إدخال مفتاح OpenRouter API."
+    url = "https://openrouter.ai/api/v1/auth/key"
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.get(url, headers={"Authorization": f"Bearer {key}"})
+        if resp.status_code == 200:
+            info = (resp.json() or {}).get("data") or {}
+            is_free = bool(info.get("is_free_tier"))
+            tier_lbl = "حساب مجاني" if is_free else "حساب رصيد فعّال"
+            return True, f"مفتاح OpenRouter صالح ومتصل بنجاح ({tier_lbl} — النموذج: {model})."
+        if resp.status_code in (401, 403):
+            return False, "مفتاح OpenRouter غير صالح — تأكد من نسخه كاملاً (يبدأ عادةً بـ sk-or-v1-...)."
+        return False, f"استجابة غير متوقعة من OpenRouter (HTTP {resp.status_code})."
+    except httpx.TimeoutException:
+        return False, "انتهت مهلة الاتصال بخادم OpenRouter — تحقق من الإنترنت."
+    except Exception as e:  # noqa: BLE001
+        return False, f"تعذّر الاتصال بخادم OpenRouter: {type(e).__name__}"
+
+
 def _verify_google_vision(api_key: str) -> tuple[bool, str]:
     key = api_key.strip()
     if not key:
@@ -225,7 +295,41 @@ def get_api_keys(response: Response, db: Session = Depends(get_db)):
 def save_api_key(provider: ProviderId, body: SaveApiKeyIn, response: Response, db: Session = Depends(get_db)):
     _no_store(response)
 
-    if provider == "gemini":
+    if provider == "mistral_ocr":
+        key = (body.api_key or "").strip()
+        model = (body.model or "").strip() or get_mistral_ocr_model(db=db)
+        if not key and not body.model:
+            raise HTTPException(400, "يرجى إدخال مفتاح Mistral API أو اختيار نموذج.")
+        if key and len(key) < 12:
+            raise HTTPException(400, "مفتاح Mistral قصير جداً — تأكد من نسخه كاملاً.")
+        if body.verify:
+            eff_key = key or get_mistral_api_key(db=db)
+            ok, msg = _verify_mistral(eff_key)
+            if not ok:
+                raise HTTPException(400, msg)
+        if key:
+            set_secret(db, "mistral_api_key", key)
+        if body.model and body.model.strip():
+            set_plain_setting(db, "mistral_ocr_model", body.model.strip())
+
+    elif provider == "openrouter":
+        key = (body.api_key or "").strip()
+        model = (body.model or "").strip() or get_openrouter_model(db=db)
+        if not key and not body.model:
+            raise HTTPException(400, "يرجى إدخال مفتاح OpenRouter API أو اختيار نموذج.")
+        if key and len(key) < 12:
+            raise HTTPException(400, "مفتاح OpenRouter قصير جداً — تأكد من نسخه كاملاً.")
+        if body.verify:
+            eff_key = key or get_openrouter_api_key(db=db)
+            ok, msg = _verify_openrouter(eff_key, model)
+            if not ok:
+                raise HTTPException(400, msg)
+        if key:
+            set_secret(db, "openrouter_api_key", key)
+        if body.model and body.model.strip():
+            set_plain_setting(db, "openrouter_model", body.model.strip())
+
+    elif provider == "gemini":
         key = (body.api_key or "").strip()
         model = (body.model or "").strip() or get_gemini_model(db=db)
         if not key and not body.model:
@@ -274,6 +378,16 @@ def save_api_key(provider: ProviderId, body: SaveApiKeyIn, response: Response, d
 @router.post("/{provider}/test")
 def test_api_key(provider: ProviderId, body: TestApiKeyIn, response: Response, db: Session = Depends(get_db)):
     _no_store(response)
+    if provider == "mistral_ocr":
+        key = (body.api_key or "").strip() or get_mistral_api_key(db=db)
+        model = (body.model or "").strip() or get_mistral_ocr_model(db=db)
+        ok, msg = _verify_mistral(key)
+        return {"ok": ok, "message": msg, "model": model}
+    if provider == "openrouter":
+        key = (body.api_key or "").strip() or get_openrouter_api_key(db=db)
+        model = (body.model or "").strip() or get_openrouter_model(db=db)
+        ok, msg = _verify_openrouter(key, model)
+        return {"ok": ok, "message": msg, "model": model}
     if provider == "gemini":
         key = (body.api_key or "").strip() or get_gemini_api_key(db=db)
         model = (body.model or "").strip() or get_gemini_model(db=db)
@@ -295,7 +409,11 @@ def test_api_key(provider: ProviderId, body: TestApiKeyIn, response: Response, d
 @router.delete("/{provider}")
 def remove_api_key(provider: ProviderId, response: Response, db: Session = Depends(get_db)):
     _no_store(response)
-    if provider == "gemini":
+    if provider == "mistral_ocr":
+        delete_secret(db, "mistral_api_key")
+    elif provider == "openrouter":
+        delete_secret(db, "openrouter_api_key")
+    elif provider == "gemini":
         delete_secret(db, "gemini_api_key")
     elif provider == "google_vision":
         delete_secret(db, "google_vision_api_key")

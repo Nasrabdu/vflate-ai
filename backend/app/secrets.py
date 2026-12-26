@@ -35,6 +35,20 @@ GEMINI_MODELS = [
     {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro (أقصى دقة للمخطوطات المعقدة)"},
 ]
 
+MISTRAL_OCR_MODELS = [
+    {"id": "mistral-ocr-latest", "label": "Mistral OCR Latest (الأحدث — ممتاز للعربي والجداول)"},
+    {"id": "mistral-ocr-2505", "label": "Mistral OCR 2505 (إصدار مستقر)"},
+]
+
+OPENROUTER_MODELS = [
+    {"id": "google/gemini-2.5-flash", "label": "Google Gemini 2.5 Flash (أفضل دقة للعربي — بدون حظر أوروبي)"},
+    {"id": "google/gemini-2.5-flash-lite", "label": "Google Gemini 2.5 Flash Lite (الأسرع والأوفر)"},
+    {"id": "google/gemini-3-flash-preview", "label": "Google Gemini 3 Flash Preview (دقة فائقة)"},
+    {"id": "qwen/qwen2.5-vl-72b-instruct", "label": "Qwen 2.5 VL 72B (قوي جداً في العربية والمستندات)"},
+    {"id": "openai/gpt-4o-mini", "label": "OpenAI GPT-4o Mini (سريع ومستقر)"},
+    {"id": "openrouter/free", "label": "OpenRouter Free (توجيه تلقائي للنماذج المجانية)"},
+]
+
 
 def _derive_fernet_key(raw: str) -> bytes:
     """Accept either a valid Fernet key or derive a deterministic 32-byte key from a passphrase."""
@@ -208,6 +222,38 @@ def get_gemini_model(db: Session | None = None) -> str:
 def get_google_vision_api_key(db: Session | None = None) -> str:
     val, _, _ = resolve_secret("google_vision_api_key", get_settings().google_vision_api_key, db=db)
     return val
+
+
+def get_mistral_api_key(db: Session | None = None) -> str:
+    val, _, _ = resolve_secret("mistral_api_key", get_settings().mistral_api_key, db=db)
+    return val
+
+
+def get_mistral_ocr_model(db: Session | None = None) -> str:
+    default = get_settings().mistral_ocr_model
+    try:
+        if db is not None:
+            return get_plain_setting(db, "mistral_ocr_model", default)
+        with SessionLocal() as sdb:
+            return get_plain_setting(sdb, "mistral_ocr_model", default)
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def get_openrouter_api_key(db: Session | None = None) -> str:
+    val, _, _ = resolve_secret("openrouter_api_key", get_settings().openrouter_api_key, db=db)
+    return val
+
+
+def get_openrouter_model(db: Session | None = None) -> str:
+    default = get_settings().openrouter_model
+    try:
+        if db is not None:
+            return get_plain_setting(db, "openrouter_model", default)
+        with SessionLocal() as sdb:
+            return get_plain_setting(sdb, "openrouter_model", default)
+    except Exception:  # noqa: BLE001
+        return default
 
 
 def get_azure_docintel_credentials(db: Session | None = None) -> tuple[str, str]:

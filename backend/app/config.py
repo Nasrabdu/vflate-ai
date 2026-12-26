@@ -58,6 +58,10 @@ class Settings(BaseSettings):
     low_vram: bool = True  # unload Surya recognition when Qari is used (8GB GPUs)
 
     # --- Cloud OCR providers ---
+    mistral_api_key: str = ""
+    mistral_ocr_model: str = "mistral-ocr-latest"
+    openrouter_api_key: str = ""
+    openrouter_model: str = "google/gemini-2.5-flash"
     google_vision_api_key: str = ""
     azure_docintel_endpoint: str = ""  # e.g. https://<name>.cognitiveservices.azure.com
     azure_docintel_key: str = ""

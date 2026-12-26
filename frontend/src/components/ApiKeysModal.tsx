@@ -21,24 +21,48 @@ import type { ApiKeysStatus, ApiProviderId, StorageStatus } from "@/lib/types";
 
 const PROVIDERS: {
   id: ApiProviderId;
+  shortLabel: string;
   title: string;
   subtitle: string;
   keyPlaceholder: string;
+  signupUrl?: string;
+  signupLabel?: string;
 }[] = [
   {
+    id: "mistral_ocr",
+    shortLabel: "Mistral",
+    title: "Mistral OCR (موصى به لسيرفر أوروبا)",
+    subtitle: "مجاني للبدء بدون بطاقة، ممتاز للكتب العربية والجداول وبدون أي حظر أوروبي",
+    keyPlaceholder: "مفتاح API من console.mistral.ai",
+    signupUrl: "https://console.mistral.ai/api-keys/",
+    signupLabel: "إنشاء مفتاح مجاني في console.mistral.ai",
+  },
+  {
+    id: "openrouter",
+    shortLabel: "OpenRouter",
+    title: "OpenRouter (Gemini / Qwen / GPT Vision)",
+    subtitle: "يعمل في أوروبا بدون حظر ويدعم Gemini Flash و Qwen VL وبطاقات افتراضية",
+    keyPlaceholder: "sk-or-v1-...",
+    signupUrl: "https://openrouter.ai/keys",
+    signupLabel: "إنشاء مفتاح في openrouter.ai/keys",
+  },
+  {
     id: "gemini",
-    title: "Gemini API (الأفضل للعربي)",
+    shortLabel: "Gemini",
+    title: "Gemini API المباشر",
     subtitle: "استخراج فائق الدقة مع توفير التوكن وتجميع 2–4 صفحات",
     keyPlaceholder: "AIza... أو AQ.Ab8R...",
   },
   {
     id: "google_vision",
+    shortLabel: "Vision",
     title: "Google Cloud Vision",
     subtitle: "سحابي سريع بصناديق كلمات دقيقة للعربية والإنجليزية",
     keyPlaceholder: "AIza...",
   },
   {
     id: "azure_read",
+    shortLabel: "Azure",
     title: "Azure Document Intelligence",
     subtitle: "خدمة Azure Read للمستندات العربية والجداول",
     keyPlaceholder: "مفتاح الاشتراك من Azure Portal",
@@ -56,11 +80,13 @@ export function ApiKeysModal({
 }) {
   const [status, setStatus] = useState<ApiKeysStatus | null>(null);
   const [loading, setLoading] = useState(false);
-  const [activeTab, setActiveTab] = useState<ApiProviderId>("gemini");
+  const [activeTab, setActiveTab] = useState<ApiProviderId>("mistral_ocr");
 
   // Form inputs (never prefilled with raw keys — backend never sends raw keys!)
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [showKey, setShowKey] = useState(false);
+  const [mistralModel, setMistralModel] = useState("mistral-ocr-latest");
+  const [openrouterModel, setOpenrouterModel] = useState("google/gemini-2.5-flash");
   const [geminiModel, setGeminiModel] = useState("gemini-3.5-flash-lite");
   const [azureEndpoint, setAzureEndpoint] = useState("");
   const [verifyBeforeSave, setVerifyBeforeSave] = useState(true);
@@ -75,6 +101,8 @@ export function ApiKeysModal({
     try {
       const data = await api.getApiKeys();
       setStatus(data);
+      if (data.providers.mistral_ocr?.model) setMistralModel(data.providers.mistral_ocr.model);
+      if (data.providers.openrouter?.model) setOpenrouterModel(data.providers.openrouter.model);
       if (data.providers.gemini?.model) setGeminiModel(data.providers.gemini.model);
       if (data.providers.azure_read?.endpoint) setAzureEndpoint(data.providers.azure_read.endpoint);
     } catch (e) {
@@ -105,11 +133,24 @@ export function ApiKeysModal({
   const curProvider = status?.providers[activeTab];
   const curMeta = PROVIDERS.find((p) => p.id === activeTab)!;
 
+  const activeModel =
+    activeTab === "mistral_ocr"
+      ? mistralModel
+      : activeTab === "openrouter"
+        ? openrouterModel
+        : activeTab === "gemini"
+          ? geminiModel
+          : undefined;
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
     const trimmedKey = apiKeyInput.trim();
-    if (activeTab === "gemini" && !trimmedKey && geminiModel === curProvider?.model) {
+    if (
+      (activeTab === "mistral_ocr" || activeTab === "openrouter" || activeTab === "gemini") &&
+      !trimmedKey &&
+      activeModel === curProvider?.model
+    ) {
       setFeedback({ ok: false, text: "أدخل مفتاح API جديداً أو غيّر النموذج للحفظ." });
       return;
     }
@@ -126,7 +167,7 @@ export function ApiKeysModal({
     try {
       const updated = await api.saveApiKey(activeTab, {
         api_key: trimmedKey || undefined,
-        model: activeTab === "gemini" ? geminiModel : undefined,
+        model: activeModel,
         endpoint: activeTab === "azure_read" ? azureEndpoint.trim() : undefined,
         verify: verifyBeforeSave && Boolean(trimmedKey),
       });
@@ -153,7 +194,7 @@ export function ApiKeysModal({
     try {
       const res = await api.testApiKey(activeTab, {
         api_key: apiKeyInput.trim() || undefined,
-        model: activeTab === "gemini" ? geminiModel : undefined,
+        model: activeModel,
         endpoint: activeTab === "azure_read" ? azureEndpoint.trim() : undefined,
       });
       setFeedback({ ok: res.ok, text: res.message });
@@ -229,7 +270,7 @@ export function ApiKeysModal({
         </div>
 
         {/* Provider Tabs */}
-        <div className="mb-4 grid grid-cols-3 gap-1.5 rounded-2xl bg-gray-100 p-1">
+        <div className="mb-4 grid grid-cols-3 gap-1.5 rounded-2xl bg-gray-100 p-1 sm:grid-cols-5">
           {PROVIDERS.map((p) => {
             const pStat = status?.providers[p.id];
             const active = activeTab === p.id;
@@ -248,7 +289,7 @@ export function ApiKeysModal({
                       pStat?.configured ? "bg-emerald-500" : "bg-gray-300"
                     }`}
                   />
-                  <span>{p.id === "gemini" ? "Gemini" : p.id === "google_vision" ? "Vision" : "Azure"}</span>
+                  <span>{p.shortLabel}</span>
                 </span>
               </button>
             );
@@ -282,6 +323,19 @@ export function ApiKeysModal({
                       : "غير مفعّل"}
                 </span>
               </div>
+
+              {curMeta.signupUrl && (
+                <div className="mt-2">
+                  <a
+                    href={curMeta.signupUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-bold text-[#158d75] underline hover:text-[#116f5c]"
+                  >
+                    {curMeta.signupLabel} ↗
+                  </a>
+                </div>
+              )}
 
               {curProvider?.configured && curProvider.masked_key && (
                 <div className="mt-2.5 flex items-center justify-between rounded-xl bg-white px-3 py-2 text-xs border border-gray-100">
@@ -339,6 +393,65 @@ export function ApiKeysModal({
                 </button>
               </div>
             </div>
+
+            {/* Mistral Model Picker */}
+            {activeTab === "mistral_ocr" && (
+              <div>
+                <label className="mb-1.5 flex items-center gap-1.5 text-xs font-bold text-gray-700">
+                  <Sparkles className="h-3.5 w-3.5 text-[#1cad90]" />
+                  <span>نموذج Mistral OCR</span>
+                </label>
+                <select
+                  value={mistralModel}
+                  onChange={(e) => setMistralModel(e.target.value)}
+                  className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-xs font-semibold text-[#14171f] focus:border-[#23c2a2] focus:outline-none"
+                >
+                  {(status?.mistral_models || [
+                    { id: "mistral-ocr-latest", label: "Mistral OCR Latest" },
+                  ]).map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {/* OpenRouter Model Picker + Custom Model ID */}
+            {activeTab === "openrouter" && (
+              <div className="space-y-2">
+                <label className="mb-1 flex items-center gap-1.5 text-xs font-bold text-gray-700">
+                  <Sparkles className="h-3.5 w-3.5 text-[#1cad90]" />
+                  <span>نموذج OpenRouter للرؤية واستخراج النصوص</span>
+                </label>
+                <select
+                  value={
+                    (status?.openrouter_models || []).some((m) => m.id === openrouterModel)
+                      ? openrouterModel
+                      : "__custom__"
+                  }
+                  onChange={(e) => {
+                    if (e.target.value !== "__custom__") setOpenrouterModel(e.target.value);
+                  }}
+                  className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-xs font-semibold text-[#14171f] focus:border-[#23c2a2] focus:outline-none"
+                >
+                  {(status?.openrouter_models || []).map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                  <option value="__custom__">نموذج مخصص (أدخل المعرّف بالأسفل)...</option>
+                </select>
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={openrouterModel}
+                  onChange={(e) => setOpenrouterModel(e.target.value)}
+                  placeholder="google/gemini-2.5-flash"
+                  className="w-full rounded-xl border border-gray-200 bg-gray-50/60 px-3 py-2 text-[11px] font-mono text-gray-700 focus:border-[#23c2a2] focus:bg-white focus:outline-none"
+                />
+              </div>
+            )}
 
             {/* Gemini Model Picker */}
             {activeTab === "gemini" && (

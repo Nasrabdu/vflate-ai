@@ -1,6 +1,8 @@
 export type OcrEngineId =
   | "surya"
   | "qari_hybrid"
+  | "mistral_ocr"
+  | "openrouter"
   | "google_vision"
   | "azure_read"
   | "gemini_hybrid";
@@ -213,7 +215,7 @@ export interface TokenUsageSummary {
   recent: TokenUsageEntry[];
 }
 
-export type ApiProviderId = "gemini" | "google_vision" | "azure_read";
+export type ApiProviderId = "mistral_ocr" | "openrouter" | "gemini" | "google_vision" | "azure_read";
 
 export interface ApiProviderStatus {
   configured: boolean;
@@ -228,6 +230,8 @@ export interface ApiKeysStatus {
   encrypted_at_rest: boolean;
   encryption_alg: string;
   gemini_models: { id: string; label: string }[];
+  mistral_models?: { id: string; label: string }[];
+  openrouter_models?: { id: string; label: string }[];
   providers: Record<ApiProviderId, ApiProviderStatus>;
 }
 

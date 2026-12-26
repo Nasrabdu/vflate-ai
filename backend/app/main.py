@@ -13,7 +13,14 @@ from .auth import verify_session_token
 from .config import get_settings
 from .db import SessionLocal, init_db
 from .routers import api_keys, auth, documents, events, exports, maintenance, pages, remote_gpu, search, uploads, usage
-from .secrets import get_azure_docintel_credentials, get_gemini_api_key, get_google_vision_api_key, get_ocr_mode
+from .secrets import (
+    get_azure_docintel_credentials,
+    get_gemini_api_key,
+    get_google_vision_api_key,
+    get_mistral_api_key,
+    get_ocr_mode,
+    get_openrouter_api_key,
+)
 from .services.retention import cleanup_expired_storage
 
 log = logging.getLogger(__name__)
@@ -138,6 +145,20 @@ def engines():
     az_ep, az_key = get_azure_docintel_credentials()
 
     cloud_engines = [
+        {
+            "id": "mistral_ocr",
+            "name": "Mistral OCR (ممتاز للعربي — يعمل في أوروبا)",
+            "kind": "cloud",
+            "available": bool(get_mistral_api_key()),
+            "description": "استخراج عالي الدقة للكتب العربية والجداول بدون حظر جغرافي (مجاني للبدء بدون بطاقة)",
+        },
+        {
+            "id": "openrouter",
+            "name": "OpenRouter (Gemini / Qwen / GPT Vision)",
+            "kind": "cloud",
+            "available": bool(get_openrouter_api_key()),
+            "description": "يشغّل نماذج Gemini Flash و Qwen VL و GPT-4o Mini من أوروبا بدون حظر جغرافي",
+        },
         {
             "id": "gemini_hybrid",
             "name": "Gemini API (الأفضل للعربي)",

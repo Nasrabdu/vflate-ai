@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-OcrEngine = Literal["surya", "qari_hybrid", "google_vision", "azure_read", "gemini_hybrid"]
+OcrEngine = Literal["surya", "qari_hybrid", "mistral_ocr", "openrouter", "google_vision", "azure_read", "gemini_hybrid"]
 ColorMode = Literal["original", "color", "gray", "bw"]
 
 

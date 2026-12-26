@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import logging
+import re
 import time
 
 import cv2
@@ -19,6 +20,10 @@ from ..secrets import (
     get_gemini_api_key,
     get_gemini_model,
     get_google_vision_api_key,
+    get_mistral_api_key,
+    get_mistral_ocr_model,
+    get_openrouter_api_key,
+    get_openrouter_model,
 )
 from .base import OCRLine, OCRResult, OCRWord, build_ocr_result, clamp_bbox, split_line_to_words
 
@@ -606,3 +611,237 @@ def recognize_gemini_hybrid(
     text_only: bool = False,
 ) -> OCRResult:
     return recognize_gemini_batch([img], languages=languages, token_saver=token_saver, text_only=text_only)[0]
+
+
+# ---------------------------------------------------------------------------
+# 4. Mistral OCR (https://api.mistral.ai/v1/ocr — EU-native, no EU geo-block!)
+# ---------------------------------------------------------------------------
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]+\)")
+_MD_HEADING_RE = re.compile(r"^\s*#{1,6}\s+")
+
+
+def _markdown_to_ocr_lines(
+    markdown: str,
+    crop_norm: tuple[float, float, float, float],
+    confidence: float = 0.96,
+) -> list[OCRLine]:
+    cleaned_md = _MD_IMAGE_RE.sub("", markdown or "")
+    raw_lines: list[str] = []
+    for ln in cleaned_md.splitlines():
+        s = _MD_HEADING_RE.sub("", ln).strip()
+        if not s:
+            continue
+        # Skip pure markdown table divider lines like | --- | --- |
+        if re.fullmatch(r"[\|\s:\-]+", s):
+            continue
+        if s.startswith("|") and s.endswith("|"):
+            s = "  ".join(part.strip() for part in s.strip("|").split("|") if part.strip())
+        txt = clean_ocr_text(s)
+        if txt:
+            raw_lines.append(txt)
+
+    if not raw_lines:
+        return []
+
+    nx0, ny0, nx1, ny1 = crop_norm
+    cw = max(1e-5, nx1 - nx0)
+    ch = max(1e-5, ny1 - ny0)
+    n = max(1, len(raw_lines))
+    ocr_lines: list[OCRLine] = []
+    for idx, txt in enumerate(raw_lines):
+        bbox = clamp_bbox([
+            nx0 + 0.01 * cw,
+            ny0 + (idx / n) * ch,
+            nx1 - 0.01 * cw,
+            ny0 + ((idx + 1) / n) * ch,
+        ])
+        ocr_lines.append(
+            OCRLine(
+                text=txt,
+                bbox=bbox,
+                confidence=confidence,
+                rtl=is_rtl_text(txt),
+                words=split_line_to_words(txt, bbox, confidence),
+            )
+        )
+    return ocr_lines
+
+
+def recognize_mistral_ocr(
+    img: Image.Image,
+    languages: list[str] | None = None,
+    token_saver: bool = True,
+) -> OCRResult:
+    api_key = get_mistral_api_key()
+    if not api_key:
+        raise RuntimeError("لم يتم ضبط مفتاح Mistral OCR — أضفه من خيار «مفاتيح API» في الواجهة.")
+
+    jpg_bytes, crop_norm, is_blank = _prepare_gemini_image(img, token_saver=token_saver)
+    model = get_mistral_ocr_model()
+    if is_blank:
+        return build_ocr_result([], engine="mistral_ocr", usage={"model": model, "total_tokens": 0, "skipped_blank": True})
+
+    b64 = base64.b64encode(jpg_bytes).decode("ascii")
+    payload = {
+        "model": model,
+        "document": {
+            "type": "image_url",
+            "image_url": f"data:image/jpeg;base64,{b64}",
+        },
+        "include_image_base64": False,
+    }
+    url = "https://api.mistral.ai/v1/ocr"
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+
+    data = None
+    last_err = ""
+    with httpx.Client(timeout=90.0) as client:
+        for attempt in range(3):
+            try:
+                resp = client.post(url, headers=headers, json=payload)
+            except httpx.TimeoutException as te:
+                last_err = f"Mistral OCR timeout: {te}"
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            if resp.status_code in (429, 500, 502, 503, 504):
+                last_err = f"Mistral OCR error ({resp.status_code}): {resp.text[:240]}"
+                time.sleep(2.0 * (2**attempt))
+                continue
+            if resp.status_code >= 400:
+                raise RuntimeError(f"Mistral OCR error ({resp.status_code}): {resp.text[:300]}")
+            data = resp.json()
+            break
+    if data is None:
+        raise RuntimeError(last_err or "Mistral OCR temporarily unavailable")
+
+    pages = data.get("pages") or []
+    md_parts = [str(p.get("markdown") or "") for p in pages if isinstance(p, dict)]
+    full_md = "\n".join(md_parts).strip()
+    ocr_lines = _markdown_to_ocr_lines(full_md, crop_norm, confidence=0.96)
+    used_model = str(data.get("model") or model)
+    return build_ocr_result(
+        ocr_lines,
+        engine="mistral_ocr",
+        usage={"model": used_model, "prompt_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. OpenRouter Vision / OCR (https://openrouter.ai/api/v1/chat/completions)
+# ---------------------------------------------------------------------------
+def recognize_openrouter_vision(
+    img: Image.Image,
+    languages: list[str] | None = None,
+    token_saver: bool = True,
+    text_only: bool = False,
+) -> OCRResult:
+    api_key = get_openrouter_api_key()
+    if not api_key:
+        raise RuntimeError("لم يتم ضبط مفتاح OpenRouter — أضفه من خيار «مفاتيح API» في الواجهة.")
+
+    jpg_bytes, crop_norm, is_blank = _prepare_gemini_image(img, token_saver=token_saver)
+    model = get_openrouter_model()
+    if is_blank:
+        return build_ocr_result(
+            [],
+            engine="openrouter",
+            usage={"model": model, "prompt_tokens": 0, "output_tokens": 0, "total_tokens": 0, "skipped_blank": True},
+        )
+
+    b64 = base64.b64encode(jpg_bytes).decode("ascii")
+    if text_only:
+        prompt = (
+            "Extract all text from this scanned page in exact reading order (Arabic/English). "
+            "Preserve diacritics (tashkeel), numbers, and punctuation accurately. Do not add commentary or markdown fences. "
+            "Output ONLY the extracted text lines."
+        )
+    else:
+        prompt = (
+            "OCR this page in exact reading order (Arabic/English). Preserve tashkeel, numbers, punctuation. No hallucination. "
+            "Each line is [text,ymin,xmin,ymax,xmax] on a 0-1000 box scale. "
+            'Return ONLY valid JSON: {"p":[["line text",y0,x0,y1,x1],...]}'
+        )
+
+    payload: dict = {
+        "model": model,
+        "temperature": 0.0,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                ],
+            }
+        ],
+    }
+    url = "https://openrouter.ai/api/v1/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": "https://vflate-ai.duckdns.org",
+        "X-Title": "Vflate PDF Studio",
+    }
+
+    data = None
+    last_err = ""
+    with httpx.Client(timeout=120.0) as client:
+        for attempt in range(3):
+            try:
+                resp = client.post(url, headers=headers, json=payload)
+            except httpx.TimeoutException as te:
+                last_err = f"OpenRouter timeout: {te}"
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            if resp.status_code in (429, 500, 502, 503, 504):
+                last_err = f"OpenRouter error ({resp.status_code}): {resp.text[:240]}"
+                time.sleep(2.0 * (2**attempt))
+                continue
+            if resp.status_code >= 400:
+                raise RuntimeError(f"OpenRouter API error ({resp.status_code}): {resp.text[:300]}")
+            data = resp.json()
+            break
+    if data is None:
+        raise RuntimeError(last_err or "OpenRouter API temporarily unavailable")
+
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError(f"OpenRouter returned no choices: {str(data)[:240]}")
+    content = (choices[0].get("message") or {}).get("content") or ""
+    if isinstance(content, list):
+        content = "\n".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+    raw_str = str(content).strip()
+    if raw_str.startswith("```"):
+        raw_str = raw_str.strip("`").removeprefix("json").removeprefix("markdown").strip()
+
+    ocr_lines: list[OCRLine] = []
+    if not text_only:
+        try:
+            parsed = json.loads(raw_str)
+            pages_arr = parsed.get("p") if isinstance(parsed, dict) else parsed
+            if isinstance(pages_arr, list):
+                if len(pages_arr) == 1 and isinstance(pages_arr[0], list) and pages_arr[0] and isinstance(pages_arr[0][0], list):
+                    pages_arr = pages_arr[0]
+                ocr_lines = _parse_compact_page_lines(pages_arr, crop_norm, text_only=False)
+        except Exception:  # noqa: BLE001
+            ocr_lines = []
+
+    if not ocr_lines and raw_str:
+        ocr_lines = _markdown_to_ocr_lines(raw_str, crop_norm, confidence=0.95)
+
+    u = data.get("usage") or {}
+    p_tok = int(u.get("prompt_tokens") or 0)
+    o_tok = int(u.get("completion_tokens") or 0)
+    t_tok = int(u.get("total_tokens") or (p_tok + o_tok))
+    used_model = str(data.get("model") or model)
+    return build_ocr_result(
+        ocr_lines,
+        engine="openrouter",
+        usage={
+            "model": used_model,
+            "prompt_tokens": p_tok,
+            "output_tokens": o_tok,
+            "thoughts_tokens": 0,
+            "total_tokens": t_tok,
+        },
+    )
