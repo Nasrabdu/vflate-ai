@@ -41,12 +41,14 @@ MISTRAL_OCR_MODELS = [
 ]
 
 OPENROUTER_MODELS = [
-    {"id": "google/gemini-2.5-flash", "label": "Google Gemini 2.5 Flash (أفضل دقة للعربي — بدون حظر أوروبي)"},
-    {"id": "google/gemini-2.5-flash-lite", "label": "Google Gemini 2.5 Flash Lite (الأسرع والأوفر)"},
-    {"id": "google/gemini-3-flash-preview", "label": "Google Gemini 3 Flash Preview (دقة فائقة)"},
-    {"id": "qwen/qwen2.5-vl-72b-instruct", "label": "Qwen 2.5 VL 72B (قوي جداً في العربية والمستندات)"},
-    {"id": "openai/gpt-4o-mini", "label": "OpenAI GPT-4o Mini (سريع ومستقر)"},
-    {"id": "openrouter/free", "label": "OpenRouter Free (توجيه تلقائي للنماذج المجانية)"},
+    {"id": "particle-ai/particle-1:free", "label": "Particle-1 Vision (مجاني 100% + تبديل تلقائي بين النماذج المجانية)"},
+    {"id": "google/gemma-4-31b-it:free", "label": "Google Gemma 4 31B (مجاني 100% — قوي بالعربي)"},
+    {"id": "google/gemma-4-26b-a4b-it:free", "label": "Google Gemma 4 26B (مجاني 100% — سريع)"},
+    {"id": "qwen/qwen4-35b-a3b", "label": "Qwen 4 35B Vision (مدفوع أرخص نموذج — ~3 سنت لكل 1,000 صفحة)"},
+    {"id": "google/gemma-4-31b-it", "label": "Google Gemma 4 31B (مدفوع اقتصادي وسريع بلا حدود 429)"},
+    {"id": "google/gemini-2.5-flash-lite", "label": "Google Gemini 2.5 Flash Lite (مدفوع اقتصادي — ممتاز للعربي)"},
+    {"id": "google/gemini-3.1-flash-lite", "label": "Google Gemini 3.1 Flash Lite (مدفوع سريع وموفر)"},
+    {"id": "google/gemini-3.5-flash-lite", "label": "Google Gemini 3.5 Flash Lite (مدفوع — أعلى دقة عربية بدون حظر أوروبا)"},
 ]
 
 

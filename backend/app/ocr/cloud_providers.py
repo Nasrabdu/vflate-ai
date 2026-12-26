@@ -733,6 +733,36 @@ def recognize_mistral_ocr(
 # ---------------------------------------------------------------------------
 # 5. OpenRouter Vision / OCR (https://openrouter.ai/api/v1/chat/completions)
 # ---------------------------------------------------------------------------
+OPENROUTER_FREE_VISION_POOL = [
+    "particle-ai/particle-1:free",
+    "google/gemma-4-31b-it:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "nvidia/nemotron-3.5-super-vl:free",
+]
+
+
+def _openrouter_candidates(model: str) -> list[str]:
+    mdl = (model or "particle-ai/particle-1:free").strip()
+    # Map retired OpenRouter model IDs automatically
+    if mdl == "google/gemini-2.5-flash":
+        mdl = "google/gemini-3.5-flash-lite"
+    if mdl == "openrouter/free" or mdl.endswith(":free"):
+        out = [mdl] if mdl != "openrouter/free" else []
+        for cand in OPENROUTER_FREE_VISION_POOL:
+            if cand not in out:
+                out.append(cand)
+        return out
+    fallbacks = {
+        "google/gemini-3.5-flash-lite": ["google/gemini-3.1-flash-lite", "google/gemini-2.5-flash-lite"],
+        "google/gemini-3.1-flash-lite": ["google/gemini-3.5-flash-lite", "google/gemini-2.5-flash-lite"],
+    }
+    out = [mdl]
+    for cand in fallbacks.get(mdl, []):
+        if cand not in out:
+            out.append(cand)
+    return out
+
+
 def recognize_openrouter_vision(
     img: Image.Image,
     languages: list[str] | None = None,
@@ -766,19 +796,6 @@ def recognize_openrouter_vision(
             'Return ONLY valid JSON: {"p":[["line text",y0,x0,y1,x1],...]}'
         )
 
-    payload: dict = {
-        "model": model,
-        "temperature": 0.0,
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-                ],
-            }
-        ],
-    }
     url = "https://openrouter.ai/api/v1/chat/completions"
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -787,25 +804,53 @@ def recognize_openrouter_vision(
         "X-Title": "Vflate PDF Studio",
     }
 
+    candidates = _openrouter_candidates(model)
     data = None
     last_err = ""
-    with httpx.Client(timeout=120.0) as client:
-        for attempt in range(3):
-            try:
-                resp = client.post(url, headers=headers, json=payload)
-            except httpx.TimeoutException as te:
-                last_err = f"OpenRouter timeout: {te}"
-                time.sleep(1.5 * (attempt + 1))
-                continue
-            if resp.status_code in (429, 500, 502, 503, 504):
-                last_err = f"OpenRouter error ({resp.status_code}): {resp.text[:240]}"
-                time.sleep(2.0 * (2**attempt))
-                continue
-            if resp.status_code >= 400:
-                raise RuntimeError(f"OpenRouter API error ({resp.status_code}): {resp.text[:300]}")
-            data = resp.json()
-            break
+    with httpx.Client(timeout=90.0) as client:
+        # Up to 2 full passes across candidate models (handles burst 429 on shared :free tier gracefully)
+        for pass_idx in range(2):
+            for cand_model in candidates:
+                payload: dict = {
+                    "model": cand_model,
+                    "temperature": 0.0,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": prompt},
+                                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                            ],
+                        }
+                    ],
+                }
+                try:
+                    resp = client.post(url, headers=headers, json=payload)
+                except httpx.TimeoutException as te:
+                    last_err = f"OpenRouter timeout ({cand_model}): {te}"
+                    continue
+
+                if resp.status_code == 200:
+                    data = resp.json()
+                    break
+                if resp.status_code == 402:
+                    raise RuntimeError(
+                        "رصيد OpenRouter غير كافٍ لهذا النموذج المدفوع — اختر نموذجاً مجانياً (:free) من إعدادات مفاتيح API أو اشحن $1–$5 في OpenRouter (تكفي لآلاف الصفحات)."
+                    )
+                if resp.status_code in (404, 429, 500, 502, 503, 504):
+                    last_err = f"OpenRouter ({resp.status_code} on {cand_model}): {resp.text[:220]}"
+                    continue
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"OpenRouter API error ({resp.status_code}): {resp.text[:300]}")
+            if data is not None:
+                break
+            if pass_idx == 0:
+                time.sleep(3.5)
     if data is None:
+        if "429" in last_err:
+            raise RuntimeError(
+                "النماذج المجانية المشتركة في OpenRouter مشغولة مؤقتاً (حد 429) — جرّب معالجة عدد أقل من الصفحات أو اشحن $1 في OpenRouter لاستخدام Qwen 4 / Gemini 3.5 بلا حدود."
+            )
         raise RuntimeError(last_err or "OpenRouter API temporarily unavailable")
 
     choices = data.get("choices") or []

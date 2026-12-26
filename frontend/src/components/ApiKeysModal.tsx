@@ -86,7 +86,7 @@ export function ApiKeysModal({
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [mistralModel, setMistralModel] = useState("mistral-ocr-latest");
-  const [openrouterModel, setOpenrouterModel] = useState("google/gemini-2.5-flash");
+  const [openrouterModel, setOpenrouterModel] = useState("particle-ai/particle-1:free");
   const [geminiModel, setGeminiModel] = useState("gemini-3.5-flash-lite");
   const [azureEndpoint, setAzureEndpoint] = useState("");
   const [verifyBeforeSave, setVerifyBeforeSave] = useState(true);
@@ -447,7 +447,7 @@ export function ApiKeysModal({
                   dir="ltr"
                   value={openrouterModel}
                   onChange={(e) => setOpenrouterModel(e.target.value)}
-                  placeholder="google/gemini-2.5-flash"
+                  placeholder="particle-ai/particle-1:free"
                   className="w-full rounded-xl border border-gray-200 bg-gray-50/60 px-3 py-2 text-[11px] font-mono text-gray-700 focus:border-[#23c2a2] focus:bg-white focus:outline-none"
                 />
               </div>

@@ -61,7 +61,7 @@ class Settings(BaseSettings):
     mistral_api_key: str = ""
     mistral_ocr_model: str = "mistral-ocr-latest"
     openrouter_api_key: str = ""
-    openrouter_model: str = "google/gemini-2.5-flash"
+    openrouter_model: str = "particle-ai/particle-1:free"
     google_vision_api_key: str = ""
     azure_docintel_endpoint: str = ""  # e.g. https://<name>.cognitiveservices.azure.com
     azure_docintel_key: str = ""
