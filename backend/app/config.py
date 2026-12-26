@@ -62,7 +62,7 @@ class Settings(BaseSettings):
     azure_docintel_endpoint: str = ""  # e.g. https://<name>.cognitiveservices.azure.com
     azure_docintel_key: str = ""
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     gemini_token_budget: int = 1_000_000
     gemini_batch_pages: int = 3
     gemini_smart_max_dim: int = 1344

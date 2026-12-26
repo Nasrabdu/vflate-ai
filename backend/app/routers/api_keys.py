@@ -81,58 +81,89 @@ def _build_status(db: Session) -> dict:
     }
 
 
+def _extract_google_err(resp: httpx.Response, secret_key: str) -> str:
+    msg = ""
+    try:
+        data = resp.json()
+        err = data.get("error")
+        if isinstance(err, dict):
+            msg = str(err.get("message") or "")
+    except Exception:  # noqa: BLE001
+        msg = (resp.text or "")[:240]
+    if secret_key and secret_key in msg:
+        msg = msg.replace(secret_key, "***")
+    return msg.strip()[:260]
+
+
 def _verify_gemini(api_key: str, model: str) -> tuple[bool, str]:
-    from ..ocr.cloud_providers import gemini_endpoint_urls, gemini_model_candidates, is_vertex_express_key
+    from ..ocr.cloud_providers import gemini_endpoint_urls, gemini_model_candidates
 
     key = api_key.strip()
     if not key:
         return False, "لم يتم إدخال مفتاح Gemini API."
-    mdl = (model or "gemini-2.5-flash").strip()
+    mdl = (model or "gemini-3.5-flash-lite").strip()
     candidates = gemini_model_candidates(mdl)
-    is_vertex = is_vertex_express_key(key)
     ping_body = {"contents": [{"role": "user", "parts": [{"text": "ping"}]}]}
 
     last_status = 0
+    last_msg = ""
+    saw_geo_block = False
+    saw_vertex_disabled = False
     saw_auth_error = False
+
     try:
         with httpx.Client(timeout=20.0) as client:
             for cand in candidates:
                 for backend_name, url in gemini_endpoint_urls(key, cand, "countTokens"):
-                    if backend_name == "aistudio_v1beta" and not is_vertex:
-                        # Zero-token metadata GET for standard AI Studio keys
-                        get_url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand}"
-                        resp = client.get(get_url, headers={"x-goog-api-key": key})
-                    else:
-                        # Zero-generation-token countTokens check (works for Vertex AI Express AQ. keys & AI Studio)
-                        resp = client.post(
-                            url,
-                            headers={"x-goog-api-key": key, "Content-Type": "application/json"},
-                            json=ping_body,
-                        )
+                    resp = client.post(
+                        url,
+                        headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                        json=ping_body,
+                    )
                     last_status = resp.status_code
                     if resp.status_code == 200:
-                        via = "Vertex AI Express" if backend_name.startswith("vertex") else "Google AI Studio"
+                        via = "Vertex AI" if backend_name.startswith("vertex") else "Google AI Studio"
                         if cand == mdl:
                             return True, f"المفتاح صالح ومتصل بنجاح عبر {via} بنموذج {cand} (0 توكن للاختبار)."
                         return (
                             True,
-                            f"المفتاح صالح ومتصل عبر {via} (النموذج {mdl} غير متاح لهذا المفتاح، وسيتم استخدام {cand} تلقائياً).",
+                            f"المفتاح صالح ومتصل عبر {via} (سيُستخدم النموذج {cand} تلقائياً).",
                         )
-                    if resp.status_code in (401, 403):
-                        saw_auth_error = True
+
+                    gmsg = _extract_google_err(resp, key)
+                    low = gmsg.lower()
+                    if gmsg:
+                        last_msg = gmsg
+                    if "user location is not supported" in low:
+                        saw_geo_block = True
                         continue
-                    if resp.status_code == 400:
-                        low = resp.text.lower()
-                        if "api key" in low or "api_key" in low or "credential" in low or "invalid" in low:
-                            saw_auth_error = True
+                    if "has not been used in project" in low or "is disabled" in low:
+                        saw_vertex_disabled = True
+                        continue
+                    if resp.status_code == 429:
+                        return True, f"المفتاح صالح لكنه وصل للحد المؤقت للطلبات (HTTP 429): {gmsg}"
+                    if resp.status_code in (401, 403) or "api key not valid" in low:
+                        saw_auth_error = True
                         continue
                     if resp.status_code == 404:
                         continue
+
+        if saw_geo_block:
+            extra = (
+                " كما أن خدمة Vertex AI (aiplatform.googleapis.com) غير مفعّلة في مشروع Google Cloud."
+                if saw_vertex_disabled
+                else ""
+            )
+            return (
+                False,
+                "مفتاحك سليم لكن Google AI Studio يرفض موقع السيرفر الحالي (User location is not supported للطبقة المجانية في أوروبا/هولندا)."
+                f"{extra} الحل الرسمي: فعّل الفوترة (Billing) أو فعّل Vertex AI API في Google Cloud Console، أو استخدم Google Cloud Vision / Azure، أو اربط جهازك المحلي بالوضع الهجين.",
+            )
         if saw_auth_error:
-            return False, "مفتاح Gemini API غير صالح أو لا يملك صلاحية الوصول (تم فحص Vertex AI و AI Studio)."
+            return False, f"مفتاح Gemini API غير صالح أو لا يملك صلاحية الوصول ({last_msg or f'HTTP {last_status}'})."
         if last_status == 404:
-            return False, f"النموذج ({mdl}) غير متاح لهذا المفتاح — جرّب gemini-2.5-flash أو gemini-2.5-flash-lite."
-        return False, f"استجابة غير متوقعة من خادم Gemini (HTTP {last_status})."
+            return False, f"النموذج ({mdl}) غير متاح لهذا المفتاح — جرّب gemini-3.5-flash-lite. ({last_msg})"
+        return False, f"استجابة غير متوقعة من Gemini (HTTP {last_status}): {last_msg}"
     except httpx.TimeoutException:
         return False, "انتهت مهلة الاتصال بخادم Gemini — تحقق من الإنترنت."
     except Exception as e:  # noqa: BLE001

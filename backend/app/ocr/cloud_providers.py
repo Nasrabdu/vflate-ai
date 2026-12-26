@@ -363,40 +363,34 @@ def _split_usage(meta: dict, model: str, weights: list[int]) -> list[dict]:
 
 
 def is_vertex_express_key(api_key: str) -> bool:
-    """Vertex AI Express Mode API keys begin with 'AQ.' and target aiplatform.googleapis.com."""
+    """Google Auth keys starting with 'AQ.' can work on AI Studio OR Vertex AI Express depending on enabled APIs."""
     return (api_key or "").strip().startswith("AQ.")
 
 
 def gemini_model_candidates(model: str) -> list[str]:
-    """Return ordered model IDs with sensible preview/stable fallbacks if a model ID returns 404."""
-    mdl = (model or "gemini-2.5-flash").strip()
+    """Return ordered model IDs with sensible fallbacks if a model ID returns 404."""
+    mdl = (model or "gemini-3.5-flash-lite").strip()
     out: list[str] = [mdl]
     fallback_map = {
-        "gemini-3.5-flash-lite": ["gemini-3.1-flash-lite-preview", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite", "gemini-2.5-flash"],
-        "gemini-3.1-flash-lite": ["gemini-3.1-flash-lite-preview", "gemini-2.5-flash-lite", "gemini-2.5-flash"],
-        "gemini-3.1-flash-lite-preview": ["gemini-3.1-flash-lite", "gemini-2.5-flash-lite", "gemini-2.5-flash"],
-        "gemini-3-flash": ["gemini-3-flash-preview", "gemini-2.5-flash"],
-        "gemini-3-flash-preview": ["gemini-3-flash", "gemini-2.5-flash"],
-        "gemini-2.5-flash-lite": ["gemini-2.5-flash"],
+        "gemini-3.5-flash-lite": ["gemini-3.1-flash-lite", "gemini-2.5-flash"],
+        "gemini-3.5-flash": ["gemini-3.5-flash-lite", "gemini-2.5-flash"],
+        "gemini-3.1-flash-lite": ["gemini-3.5-flash-lite", "gemini-2.5-flash"],
+        "gemini-2.5-flash": ["gemini-3.5-flash-lite"],
+        "gemini-2.5-pro": ["gemini-3.5-flash", "gemini-3.5-flash-lite"],
     }
     for cand in fallback_map.get(mdl, []):
         if cand not in out:
             out.append(cand)
-    if "gemini-2.5-flash" not in out:
-        out.append("gemini-2.5-flash")
     return out
 
 
 def gemini_endpoint_urls(api_key: str, model: str, method: str) -> list[tuple[str, str]]:
-    """Build ordered (backend_name, url) list supporting both Vertex AI Express (AQ.) and AI Studio (AIza)."""
-    vertex_urls = [
+    """Build ordered (backend_name, url) list trying AI Studio first, then Vertex AI Express."""
+    return [
+        ("aistudio_v1beta", f"https://generativelanguage.googleapis.com/v1beta/models/{model}:{method}"),
         ("vertex_v1beta1", f"https://aiplatform.googleapis.com/v1beta1/publishers/google/models/{model}:{method}"),
         ("vertex_v1", f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:{method}"),
     ]
-    aistudio_urls = [
-        ("aistudio_v1beta", f"https://generativelanguage.googleapis.com/v1beta/models/{model}:{method}"),
-    ]
-    return (vertex_urls + aistudio_urls) if is_vertex_express_key(api_key) else (aistudio_urls + vertex_urls)
 
 
 def _call_gemini_multi(

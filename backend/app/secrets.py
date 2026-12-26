@@ -28,12 +28,11 @@ _fernet_lock = threading.Lock()
 _fernet_instance: Fernet | None = None
 
 GEMINI_MODELS = [
-    {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash (مستقر ومضمون على AI Studio و Vertex — موصى به)"},
-    {"id": "gemini-2.5-flash-lite", "label": "Gemini 2.5 Flash Lite (سريع جداً وأوفر توكن)"},
-    {"id": "gemini-3.1-flash-lite-preview", "label": "Gemini 3.1 Flash Lite Preview (الجيل الجديد السريع)"},
-    {"id": "gemini-3-flash-preview", "label": "Gemini 3 Flash Preview (دقة عالية وسرعة ممتازة)"},
+    {"id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash Lite (الأسرع والأوفر — موصى به)"},
+    {"id": "gemini-3.5-flash", "label": "Gemini 3.5 Flash (توازن عالٍ ودقة ممتازة)"},
+    {"id": "gemini-3.1-flash-lite", "label": "Gemini 3.1 Flash Lite (احتياطي سريع)"},
+    {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash (للمشاريع القديمة / Vertex AI)"},
     {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro (أقصى دقة للمخطوطات المعقدة)"},
-    {"id": "gemini-3.1-flash-lite", "label": "Gemini 3.1 Flash Lite"},
 ]
 
 
