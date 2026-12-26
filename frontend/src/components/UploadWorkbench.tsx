@@ -52,6 +52,7 @@ import {
   useTokenUsage,
 } from "./TokenUsageWidget";
 import { ApiKeysModal, RetentionStorageCard } from "./ApiKeysModal";
+import { AccountSecurityCard } from "./AccountSecurityCard";
 import { OcrModeCard } from "./OcrModeCard";
 
 const DOC_TYPES: {
@@ -774,6 +775,8 @@ export function UploadWorkbench() {
               />
 
               <RetentionStorageCard onCleaned={refreshDocs} />
+
+              <AccountSecurityCard />
             </div>
 
             <button

@@ -5,12 +5,14 @@ import logging
 import threading
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
+from .auth import verify_session_token
 from .config import get_settings
 from .db import SessionLocal, init_db
-from .routers import api_keys, documents, events, exports, maintenance, pages, remote_gpu, search, uploads, usage
+from .routers import api_keys, auth, documents, events, exports, maintenance, pages, remote_gpu, search, uploads, usage
 from .secrets import get_azure_docintel_credentials, get_gemini_api_key, get_google_vision_api_key, get_ocr_mode
 from .services.retention import cleanup_expired_storage
 
@@ -59,7 +61,36 @@ app.add_middleware(
 )
 
 
+_PUBLIC_API_PATHS = frozenset(
+    {
+        "/api/v1/health",
+        "/api/v1/auth/status",
+        "/api/v1/auth/login",
+        "/api/v1/auth/logout",
+    }
+)
+
+
+@app.middleware("http")
+async def auth_guard_middleware(request: Request, call_next):
+    cfg = get_settings()
+    if not cfg.auth_enabled or request.method == "OPTIONS":
+        return await call_next(request)
+
+    path = request.url.path
+    if path in _PUBLIC_API_PATHS or path.startswith("/api/v1/remote-gpu/"):
+        return await call_next(request)
+
+    if path.startswith("/api/") or path in ("/docs", "/redoc", "/openapi.json"):
+        cookie = request.cookies.get(cfg.auth_cookie_name)
+        if not verify_session_token(cookie):
+            return JSONResponse({"detail": "يرجى تسجيل الدخول أولاً"}, status_code=401)
+
+    return await call_next(request)
+
+
 for r in (
+    auth.router,
     uploads.router,
     documents.router,
     pages.router,

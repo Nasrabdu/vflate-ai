@@ -1,6 +1,7 @@
 import type {
   ApiKeysStatus,
   ApiProviderId,
+  AuthStatus,
   DocumentOut,
   EnginesResponse,
   ExportOut,
@@ -23,6 +24,7 @@ export const API_BASE =
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
+    credentials: "include",
     ...init,
     headers: {
       ...(init?.body && !(init.body instanceof Blob) ? { "Content-Type": "application/json" } : {}),
@@ -30,6 +32,9 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     },
   });
   if (!res.ok) {
+    if (res.status === 401 && typeof window !== "undefined" && !path.startsWith("/api/v1/auth/")) {
+      window.dispatchEvent(new Event("vflate:unauthorized"));
+    }
     let msg = `خطأ في الخادم (${res.status})`;
     try {
       const data = await res.json();
@@ -180,6 +185,19 @@ export const api = {
     req<{ token: string; status: SystemOcrModeStatus }>("/api/v1/system/remote-gpu-token/rotate", {
       method: "POST",
     }),
+
+  getAuthStatus: () => req<AuthStatus>("/api/v1/auth/status"),
+  login: (username: string, password: string) =>
+    req<{ ok: boolean; username: string }>("/api/v1/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    }),
+  logout: () => req<{ ok: boolean }>("/api/v1/auth/logout", { method: "POST" }),
+  changePassword: (body: { current_password: string; new_username?: string; new_password: string }) =>
+    req<{ ok: boolean; username: string; message: string }>("/api/v1/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 };
 
 /**
@@ -208,6 +226,7 @@ export async function uploadPdfChunked(
       try {
         const res = await fetch(`${API_BASE}/api/v1/uploads/${init.upload_id}/chunks/${i}`, {
           method: "PUT",
+          credentials: "include",
           body: slice,
           signal,
         });

@@ -18,6 +18,11 @@ class Settings(BaseSettings):
     storage_dir: Path = BASE_DIR / "data" / "storage"
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
 
+    # --- Authentication ---
+    auth_enabled: bool = False
+    auth_session_hours: int = 168  # 7 days
+    auth_cookie_name: str = "vflate_session"
+
     # --- Limits ---
     max_pages: int = 1000
     max_upload_mb: int = 1024

@@ -239,6 +239,13 @@ export interface StorageStatus {
   next_expiry_at: string | null;
 }
 
+export interface AuthStatus {
+  auth_enabled: boolean;
+  authenticated: boolean;
+  username: string | null;
+  configured: boolean;
+}
+
 export interface StorageCleanupResult {
   deleted_documents: number;
   deleted_uploads: number;
