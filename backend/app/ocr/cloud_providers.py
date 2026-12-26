@@ -707,6 +707,10 @@ def recognize_mistral_ocr(
                 last_err = f"Mistral OCR error ({resp.status_code}): {resp.text[:240]}"
                 time.sleep(2.0 * (2**attempt))
                 continue
+            if resp.status_code == 402 or "billing_no_api_budget_configured" in resp.text:
+                raise RuntimeError(
+                    "مفتاح Mistral سليم لكن الخطة المجانية غير مفعّلة بعد — ادخل إلى console.mistral.ai ثم Billing وفعّل خطة Experiment (المجانية بدون بطاقة)."
+                )
             if resp.status_code >= 400:
                 raise RuntimeError(f"Mistral OCR error ({resp.status_code}): {resp.text[:300]}")
             data = resp.json()

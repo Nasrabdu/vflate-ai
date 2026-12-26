@@ -38,6 +38,19 @@ _FAILED_BY_IP: dict[str, deque[float]] = {}
 RATE_LIMIT_MAX_ATTEMPTS = 10
 RATE_LIMIT_WINDOW_S = 600.0
 
+_CACHE_LOCK = threading.Lock()
+_CACHED_SIGNING_KEY: bytes | None = None
+_CACHED_AUTH_USER: tuple[str, str, int] | None = None
+_CACHED_AUTH_TS: float = 0.0
+_AUTH_CACHE_TTL_S = 5.0
+
+
+def invalidate_auth_cache() -> None:
+    global _CACHED_AUTH_USER, _CACHED_AUTH_TS
+    with _CACHE_LOCK:
+        _CACHED_AUTH_USER = None
+        _CACHED_AUTH_TS = 0.0
+
 
 def hash_password(password: str) -> str:
     salt = os.urandom(16)
@@ -71,11 +84,18 @@ def verify_password(password: str, stored_hash: str) -> bool:
 
 
 def _signing_key() -> bytes:
-    # Ensure master key file is initialized via secrets._get_fernet()
-    _get_fernet()
-    env_master = os.environ.get("VFLATE_MASTER_KEY", "").strip().encode("utf-8")
-    raw_master = env_master if env_master else KEY_FILE.read_bytes().strip()
-    return hmac.new(raw_master, b"vflate-auth-session-v1", hashlib.sha256).digest()
+    global _CACHED_SIGNING_KEY
+    if _CACHED_SIGNING_KEY is not None:
+        return _CACHED_SIGNING_KEY
+    with _CACHE_LOCK:
+        if _CACHED_SIGNING_KEY is not None:
+            return _CACHED_SIGNING_KEY
+        # Ensure master key file is initialized via secrets._get_fernet()
+        _get_fernet()
+        env_master = os.environ.get("VFLATE_MASTER_KEY", "").strip().encode("utf-8")
+        raw_master = env_master if env_master else KEY_FILE.read_bytes().strip()
+        _CACHED_SIGNING_KEY = hmac.new(raw_master, b"vflate-auth-session-v1", hashlib.sha256).digest()
+        return _CACHED_SIGNING_KEY
 
 
 def _get_setting(db: Session, key: str, default: str = "") -> str:
@@ -91,15 +111,26 @@ def _set_setting(db: Session, key: str, value: str) -> None:
         db.add(AppSetting(key=key, value=value))
 
 
-def get_auth_user(db: Session | None = None) -> tuple[str, str, int]:
+def get_auth_user(db: Session | None = None, *, use_cache: bool = False) -> tuple[str, str, int]:
     """Return (username, password_hash, token_version)."""
+    global _CACHED_AUTH_USER, _CACHED_AUTH_TS
+    if use_cache and db is None:
+        now = time.monotonic()
+        with _CACHE_LOCK:
+            if _CACHED_AUTH_USER is not None and (now - _CACHED_AUTH_TS) < _AUTH_CACHE_TTL_S:
+                return _CACHED_AUTH_USER
     if db is not None:
         u = _get_setting(db, "auth:username", "")
         h = _get_setting(db, "auth:password_hash", "")
         v = int(_get_setting(db, "auth:token_version", "1") or "1")
-        return u, h, v
-    with SessionLocal() as sdb:
-        return get_auth_user(sdb)
+        res = (u, h, v)
+    else:
+        with SessionLocal() as sdb:
+            res = get_auth_user(sdb)
+    with _CACHE_LOCK:
+        _CACHED_AUTH_USER = res
+        _CACHED_AUTH_TS = time.monotonic()
+    return res
 
 
 def set_auth_user(db: Session, username: str, password: str) -> tuple[str, int]:
@@ -115,6 +146,7 @@ def set_auth_user(db: Session, username: str, password: str) -> tuple[str, int]:
     _set_setting(db, "auth:password_hash", hash_password(password))
     _set_setting(db, "auth:token_version", str(new_ver))
     db.commit()
+    invalidate_auth_cache()
     return clean_user, new_ver
 
 
@@ -151,7 +183,7 @@ def verify_session_token(token: str | None, db: Session | None = None) -> str | 
             return None
         u = str(payload.get("u") or "")
         v = int(payload.get("v", -1))
-        cur_u, cur_h, cur_v = get_auth_user(db)
+        cur_u, cur_h, cur_v = get_auth_user(db, use_cache=(db is None))
         if not cur_u or not cur_h:
             return None
         if v != cur_v or not hmac.compare_digest(u.lower(), cur_u.lower()):

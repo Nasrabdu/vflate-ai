@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
-import { Loader2, Shield } from "lucide-react";
+import { Loader2, RefreshCw, Shield } from "lucide-react";
 import { api } from "@/lib/api";
 
 export function AuthGate({ children }: { children: React.ReactNode }) {
@@ -10,9 +10,10 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const isLoginPage = pathname === "/login";
 
-  const [state, setState] = useState<"checking" | "allowed" | "redirecting">("checking");
+  const [state, setState] = useState<"checking" | "allowed" | "redirecting" | "error">("checking");
 
   const check = useCallback(async () => {
+    setState("checking");
     try {
       const status = await api.getAuthStatus();
       if (!status.auth_enabled) {
@@ -41,14 +42,23 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
         }
       }
     } catch {
-      // If auth endpoint is temporarily unreachable, fail safe to login on protected routes
-      setState(isLoginPage ? "allowed" : "checking");
+      if (isLoginPage) {
+        setState("allowed");
+      } else {
+        setState("error");
+      }
     }
   }, [isLoginPage, router]);
 
   useEffect(() => {
     check();
   }, [check]);
+
+  useEffect(() => {
+    if (state !== "error") return;
+    const t = setTimeout(check, 2500);
+    return () => clearTimeout(t);
+  }, [state, check]);
 
   useEffect(() => {
     const onUnauthorized = () => {
@@ -69,8 +79,23 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
         </span>
         <div className="flex items-center gap-2 text-sm font-bold text-[#14171f]">
           <Loader2 className="h-4 w-4 animate-spin text-[#23c2a2]" />
-          <span>جاري التحقق من الجلسة...</span>
+          <span>{state === "error" ? "جاري إعادة الاتصال بالخادم..." : "جاري التحقق من الجلسة..."}</span>
         </div>
+        {state === "error" && (
+          <div className="mt-2 flex items-center gap-2">
+            <button type="button" onClick={check} className="btn-primary !py-2 !px-4 text-xs">
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>إعادة المحاولة</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => router.replace("/login")}
+              className="btn-ghost !py-2 !px-4 text-xs"
+            >
+              صفحة الدخول
+            </button>
+          </div>
+        )}
       </div>
     );
   }
