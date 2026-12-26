@@ -62,11 +62,11 @@ import {
   api,
   documentDownloadUrl,
   eventsStreamUrl,
+  fastImportPdf,
   formatBytes,
   formatEta,
   formatTimeRemaining,
   pageImageUrl,
-  uploadPdfChunked,
 } from "@/lib/api";
 import type {
   ColorMode,
@@ -510,8 +510,12 @@ function StudioInner({ id }: { id: string }) {
         const s = localStorage.getItem("vflate_import_settings_v2");
         if (s) savedSettings = { ...savedSettings, ...JSON.parse(s) };
       } catch {}
-      const up = await uploadPdfChunked(file, (p) => setImportPct(p));
-      const newDoc = await api.createDocument(up.upload_id, file.name.replace(/\.pdf$/i, ""), savedSettings);
+      const newDoc = await fastImportPdf(
+        file,
+        file.name.replace(/\.pdf$/i, ""),
+        savedSettings,
+        (p) => setImportPct(p)
+      );
       router.push(`/studio/${newDoc.id}`);
     } catch (e) {
       showToast(e instanceof Error ? e.message : "فشل الاستيراد");

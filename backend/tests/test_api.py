@@ -63,7 +63,20 @@ def run_api_integration_test() -> None:
             },
         )
         assert doc_r.status_code == 200, doc_r.text
+        assert doc_r.json()["source_page_count"] == 2 and doc_r.json()["total_pages"] == 2
         doc_id = doc_r.json()["id"]
+
+        # Verify single-request fast quick-import endpoint works end-to-end
+        print("3b) Testing single-request /api/v1/documents/quick-import...")
+        quick_r = client.post(
+            "/api/v1/documents/quick-import",
+            files={"file": ("quick_test.pdf", raw_bytes, "application/pdf")},
+            data={"title": "كتاب سريع", "settings_json": json.dumps({"preset": "flat"})},
+        )
+        assert quick_r.status_code == 200, quick_r.text
+        q_doc = quick_r.json()
+        assert q_doc["title"] == "كتاب سريع" and q_doc["total_pages"] == 2 and q_doc["source_page_count"] == 2
+        client.delete(f"/api/v1/documents/{q_doc['id']}")
 
         try:
             with SessionLocal() as db:

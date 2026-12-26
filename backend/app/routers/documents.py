@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 from datetime import timedelta
+import json
+import os
+from pathlib import Path
+import tempfile
 
 import cv2
-from fastapi import APIRouter, Depends, HTTPException
+import fitz
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from PIL import Image
 from sqlalchemy import func
@@ -15,8 +20,9 @@ from ..db import get_db
 from ..models import Document, Page, Task, Upload, utcnow
 from ..ocr.router import is_engine_available, queue_for_engine
 from ..pipeline.processor import render_pdf_page_bgr
-from ..schemas import PRESETS, DocumentCreate, DocumentOut, DocumentPatch, RunOcrIn
+from ..schemas import PRESETS, DocumentCreate, DocumentOut, DocumentPatch, ProcessingSettings, RunOcrIn
 from ..services import queue
+from ..services.pdf_validate import validate_pdf
 from ..storage import doc_prefix, get_storage, page_key, source_key, upload_dir
 
 router = APIRouter(prefix="/api/v1/documents", tags=["documents"])
@@ -104,29 +110,122 @@ def get_doc_or_404(db: Session, doc_id: str) -> Document:
     return d
 
 
+def _quick_pdf_page_count(pdf_path: Path) -> int:
+    try:
+        with fitz.open(pdf_path) as pdf:
+            return int(pdf.page_count)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _finalize_new_document(
+    db: Session,
+    pdf_path: Path,
+    filename: str,
+    title_override: str | None,
+    settings_obj: ProcessingSettings,
+    page_count: int | None = None,
+) -> Document:
+    st = get_storage()
+    s = settings_obj.model_dump()
+    if s["preset"] in PRESETS:
+        s.update(PRESETS[s["preset"]])
+    title = (title_override or filename).rsplit(".pdf", 1)[0][:500] or "مستند PDF"
+    n_pages = page_count if page_count is not None else _quick_pdf_page_count(pdf_path)
+    d = Document(
+        title=title,
+        source_key="",
+        settings=s,
+        status="queued",
+        source_page_count=n_pages,
+        total_pages=n_pages,
+    )
+    db.add(d)
+    db.flush()
+    st.put_file(source_key(d.id), pdf_path, move=True)
+    d.source_key = source_key(d.id)
+    d.source_size_bytes = st.size(d.source_key)
+    d.expires_at = utcnow() + timedelta(hours=settings.document_ttl_hours)
+    queue.enqueue(db, "ingest", "cpu", document_id=d.id, priority=10)
+    queue.log_event(db, d.id, "created", "تم استيراد الملف وإضافته إلى المكتبة")
+    return d
+
+
 @router.post("", response_model=DocumentOut)
 def create_document(body: DocumentCreate, db: Session = Depends(get_db)):
     up = db.get(Upload, body.upload_id)
     if not up or up.status != "completed":
         raise HTTPException(400, "الرفع غير مكتمل")
     st = get_storage()
-    s = body.settings.model_dump()
-    if s["preset"] in PRESETS:
-        s.update(PRESETS[s["preset"]])
-    title = (body.title or up.filename).rsplit(".pdf", 1)[0][:500]
-    d = Document(title=title, source_key="", settings=s, status="queued")
-    db.add(d)
-    db.flush()
-    st.put_file(source_key(d.id), st.path(f"{upload_dir(up.id)}/file.pdf"), move=True)
+    pdf_path = st.path(f"{upload_dir(up.id)}/file.pdf")
+    d = _finalize_new_document(db, pdf_path, up.filename, body.title, body.settings)
     st.delete_prefix(upload_dir(up.id))
-    d.source_key = source_key(d.id)
-    d.source_size_bytes = st.size(d.source_key)
-    d.expires_at = utcnow() + timedelta(hours=settings.document_ttl_hours)
     db.delete(up)
-    queue.enqueue(db, "ingest", "cpu", document_id=d.id, priority=10)
-    queue.log_event(db, d.id, "created", "تم استيراد الملف وإضافته إلى المكتبة")
     db.commit()
     return to_out(db, d)
+
+
+@router.post("/quick-import", response_model=DocumentOut)
+async def quick_import_document(
+    file: UploadFile = File(...),
+    title: str | None = Form(default=None),
+    settings_json: str | None = Form(default=None),
+    db: Session = Depends(get_db),
+):
+    """Single-request fast PDF import (skips 4-step chunk dance for small/medium files)."""
+    fname = (file.filename or "document.pdf")[:500]
+    if not fname.lower().endswith(".pdf"):
+        raise HTTPException(400, "يُقبل فقط ملفات PDF")
+
+    parsed_settings = ProcessingSettings()
+    if settings_json:
+        try:
+            parsed_settings = ProcessingSettings.model_validate(json.loads(settings_json))
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(422, f"إعدادات غير صالحة: {e}") from e
+
+    max_bytes = settings.max_upload_mb * 1024 * 1024
+    st = get_storage()
+    tmp_dir = st.path("uploads")
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix="quick_", suffix=".pdf", dir=str(tmp_dir))
+    tmp_path = Path(tmp_name)
+    total = 0
+    first_chunk = True
+    try:
+        with os.fdopen(fd, "wb") as out:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                if first_chunk:
+                    first_chunk = False
+                    if not chunk.startswith(b"%PDF-"):
+                        raise HTTPException(400, "الملف ليس PDF صالحاً")
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(413, f"الحد الأقصى لحجم الملف {settings.max_upload_mb} ميجابايت")
+                out.write(chunk)
+        if total == 0:
+            raise HTTPException(400, "الملف فارغ")
+        try:
+            info = validate_pdf(tmp_path, settings.max_pages)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from e
+
+        d = _finalize_new_document(
+            db,
+            tmp_path,
+            fname,
+            title,
+            parsed_settings,
+            page_count=int(info.get("page_count") or 0),
+        )
+        db.commit()
+        return to_out(db, d)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 @router.get("", response_model=list[DocumentOut])

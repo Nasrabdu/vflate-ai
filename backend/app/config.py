@@ -26,7 +26,7 @@ class Settings(BaseSettings):
     # --- Limits ---
     max_pages: int = 1000
     max_upload_mb: int = 1024
-    upload_chunk_mb: int = 8
+    upload_chunk_mb: int = 2
     max_render_pixels: int = 40_000_000  # guard against decompression bombs
     document_ttl_hours: int = 48  # auto-delete uploaded files after 2 days to save disk space
     upload_ttl_hours: int = 24  # auto-delete abandoned partial uploads after 24 hours

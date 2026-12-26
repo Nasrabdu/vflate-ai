@@ -222,53 +222,6 @@ def reprocess_page(page_id: str, body: ReprocessIn, db: Session = Depends(get_db
     return page_out(p, 0)
 
 
-@router.post("/pages/{page_id}/cancel", response_model=PageOut)
-def cancel_page_ocr(page_id: str, db: Session = Depends(get_db)):
-    """Cancel pending/active OCR or enhancement for a single page (vFlat 'Cancel' pill button)."""
-    p = _get_page(db, page_id)
-    d = db.get(Document, p.document_id)
-    st = get_storage()
-
-    # Cancel any pending or running tasks for this specific page
-    db.query(Task).filter(
-        Task.page_id == p.id,
-        Task.status.in_(["pending", "running"]),
-    ).update({"status": "cancelled"}, synchronize_session=False)
-
-    # Restore clean idle state for this page
-    has_text = bool((p.raw_text or "").strip()) and bool(p.ocr_engine)
-    has_clean = st.exists(page_key(p.document_id, p.id, "clean.webp"))
-    if p.status in ("pending", "processing", "ocr_pending", "ocr"):
-        p.status = "done" if has_text else ("enhanced" if has_clean else "imported")
-        p.error = None
-
-    if d and d.status == "processing":
-        active_left = (
-            db.query(Page)
-            .filter(
-                Page.document_id == d.id,
-                Page.deleted.is_(False),
-                Page.status.in_(["pending", "processing", "ocr_pending", "ocr"]),
-            )
-            .count()
-        )
-        if active_left == 0:
-            done_cnt = (
-                db.query(Page)
-                .filter(Page.document_id == d.id, Page.deleted.is_(False), Page.status == "done")
-                .count()
-            )
-            d.done_pages = done_cnt
-            d.status = "completed" if (done_cnt > 0 and d.output_key and st.exists(d.output_key)) else "ready"
-
-    if d:
-        queue.log_event(db, d.id, "page_cancelled", "تم إلغاء معالجة الصفحة", page_id=p.id)
-    db.commit()
-    pages = _ordered_pages(db, p.document_id)
-    idx = next((i + 1 for i, x in enumerate(pages) if x.id == p.id), 0)
-    return page_out(p, idx)
-
-
 def _requeue_page(db: Session, d: Document, p: Page) -> None:
     if p.status in ("done", "enhanced"):
         d.done_pages = max(0, d.done_pages - 1)

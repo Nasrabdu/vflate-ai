@@ -17,6 +17,7 @@ import {
   Loader2,
   MoreHorizontal,
   MoreVertical,
+  RefreshCw,
   Search,
   Target,
   Trash2,
@@ -27,9 +28,10 @@ import {
   api,
   documentCoverUrl,
   documentDownloadUrl,
+  fastImportPdf,
   formatBytes,
+  formatSpeed,
   formatTimeRemaining,
-  uploadPdfChunked,
 } from "@/lib/api";
 import type {
   DocumentOut,
@@ -130,10 +132,22 @@ const DEFAULT_SETTINGS: ProcessingSettings = {
 
 const ACTIVE_STATES = ["queued", "ingesting", "processing", "assembling"];
 
+interface PendingUpload {
+  tempId: string;
+  file: File;
+  title: string;
+  pct: number;
+  uploadedBytes: number;
+  totalBytes: number;
+  speedBps: number;
+  stage: "uploading" | "finalizing" | "error";
+  errorMsg?: string;
+  controller: AbortController;
+}
+
 export function UploadWorkbench() {
   const router = useRouter();
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const abortRef = useRef<AbortController | null>(null);
 
   const [docs, setDocs] = useState<DocumentOut[]>([]);
   const [loadingDocs, setLoadingDocs] = useState(true);
@@ -160,17 +174,16 @@ export function UploadWorkbench() {
   // Default import settings (saved in localStorage so one-tap Import is instant like vFlat!)
   const [settings, setSettings] = useState<ProcessingSettings>(DEFAULT_SETTINGS);
 
-  // Upload state
-  const [uploading, setUploading] = useState(false);
-  const [uploadName, setUploadName] = useState("");
-  const [uploadPct, setUploadPct] = useState(0);
-  const [uploadStage, setUploadStage] = useState("");
-  const [toast, setToast] = useState<string | null>(null);
+  // Instant inline container uploads (non-blocking — cards appear in library grid at 0ms!)
+  const [pendingUploads, setPendingUploads] = useState<PendingUpload[]>([]);
+  const [toast, setToast] = useState<{ msg: string; docId?: string } | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const showToast = (msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast(null), 3200);
+  const showToast = (msg: string, docId?: string) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToast({ msg, docId });
+    toastTimerRef.current = setTimeout(() => setToast(null), docId ? 5000 : 3200);
   };
 
   const refreshDocs = useCallback(async () => {
@@ -224,43 +237,109 @@ export function UploadWorkbench() {
     });
   };
 
-  const handleImportFile = async (file: File | null | undefined) => {
+  const runSingleUpload = useCallback(
+    async (item: PendingUpload, snapshotSettings: ProcessingSettings) => {
+      try {
+        const doc = await fastImportPdf(
+          item.file,
+          item.title,
+          snapshotSettings,
+          (pct, done, total, speedBps) => {
+            setPendingUploads((prev) =>
+              prev.map((p) =>
+                p.tempId === item.tempId
+                  ? {
+                      ...p,
+                      pct,
+                      uploadedBytes: done,
+                      totalBytes: total,
+                      speedBps: speedBps ?? p.speedBps,
+                      stage: pct >= 98 ? "finalizing" : "uploading",
+                    }
+                  : p
+              )
+            );
+          },
+          item.controller.signal
+        );
+
+        // Immediately insert the real document card into the library container grid and remove optimistic card
+        setDocs((prev) => [doc, ...prev.filter((d) => d.id !== doc.id)]);
+        setPendingUploads((prev) => prev.filter((p) => p.tempId !== item.tempId));
+        const pagesNote = doc.total_pages > 0 ? ` (${doc.total_pages} صفحة)` : "";
+        showToast(`تم إدراج «${doc.title}»${pagesNote} في المكتبة`, doc.id);
+      } catch (e) {
+        if (item.controller.signal.aborted) {
+          setPendingUploads((prev) => prev.filter((p) => p.tempId !== item.tempId));
+          return;
+        }
+        const msg = e instanceof Error ? e.message : "تعذّر استيراد الملف";
+        setPendingUploads((prev) =>
+          prev.map((p) =>
+            p.tempId === item.tempId ? { ...p, stage: "error", errorMsg: msg, speedBps: 0 } : p
+          )
+        );
+      }
+    },
+    []
+  );
+
+  const handleImportFiles = (fileList: FileList | File[] | null | undefined) => {
     setError(null);
-    if (!file || uploading) return;
-    if (!file.name.toLowerCase().endsWith(".pdf")) {
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList);
+    const pdfs = files.filter((f) => f.name.toLowerCase().endsWith(".pdf"));
+    if (pdfs.length === 0) {
       setError("يُرجى اختيار ملف بصيغة PDF فقط.");
+      if (fileInputRef.current) fileInputRef.current.value = "";
       return;
     }
 
-    setUploading(true);
-    setUploadName(file.name);
-    setUploadPct(0);
-    setUploadStage("جاري استيراد ملف PDF...");
-    const ctrl = new AbortController();
-    abortRef.current = ctrl;
+    const snapshotSettings = { ...settings };
+    const newItems: PendingUpload[] = pdfs.map((file, idx) => ({
+      tempId: `up_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`,
+      file,
+      title: file.name.replace(/\.pdf$/i, ""),
+      pct: 1,
+      uploadedBytes: 0,
+      totalBytes: file.size,
+      speedBps: 0,
+      stage: "uploading",
+      controller: new AbortController(),
+    }));
 
-    try {
-      const up = await uploadPdfChunked(
-        file,
-        (pct, done, total) => {
-          setUploadPct(pct);
-          setUploadStage(`${formatBytes(done)} / ${formatBytes(total)} (${pct}%)`);
-        },
-        ctrl.signal
-      );
-      setUploadStage(`تم استيراد ${up.page_count} صفحة — جاري فتح حاويات الصفحات...`);
-      const doc = await api.createDocument(
-        up.upload_id,
-        file.name.replace(/\.pdf$/i, ""),
-        settings
-      );
-      router.push(`/studio/${doc.id}`);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "تعذّر استيراد الملف");
-      setUploading(false);
-    } finally {
-      if (fileInputRef.current) fileInputRef.current.value = "";
+    // Insert instantly into the Library container grid at 0 ms!
+    setPendingUploads((prev) => [...newItems, ...prev]);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+
+    // Start fast uploads immediately in background
+    newItems.forEach((item) => {
+      void runSingleUpload(item, snapshotSettings);
+    });
+  };
+
+  const retryPendingUpload = (tempId: string) => {
+    const target = pendingUploads.find((p) => p.tempId === tempId);
+    if (!target) return;
+    const refreshed: PendingUpload = {
+      ...target,
+      pct: 1,
+      uploadedBytes: 0,
+      speedBps: 0,
+      stage: "uploading",
+      errorMsg: undefined,
+      controller: new AbortController(),
+    };
+    setPendingUploads((prev) => prev.map((p) => (p.tempId === tempId ? refreshed : p)));
+    void runSingleUpload(refreshed, { ...settings });
+  };
+
+  const cancelOrRemovePending = (tempId: string) => {
+    const target = pendingUploads.find((p) => p.tempId === tempId);
+    if (target) {
+      target.controller.abort();
     }
+    setPendingUploads((prev) => prev.filter((p) => p.tempId !== tempId));
   };
 
   const filteredDocs = useMemo(() => {
@@ -335,17 +414,18 @@ export function UploadWorkbench() {
       onDrop={(e) => {
         e.preventDefault();
         setDragActive(false);
-        handleImportFile(e.dataTransfer.files?.[0]);
+        handleImportFiles(e.dataTransfer.files);
       }}
       className="min-h-screen bg-white pb-28"
     >
-      {/* Hidden file picker */}
+      {/* Hidden file picker (supports selecting one or multiple PDFs) */}
       <input
         ref={fileInputRef}
         type="file"
         accept=".pdf,application/pdf"
+        multiple
         className="hidden"
-        onChange={(e) => handleImportFile(e.target.files?.[0])}
+        onChange={(e) => handleImportFiles(e.target.files)}
       />
 
       {/* ---------- Exact vFlat Top Header (المكتبة vFlat) ---------- */}
@@ -439,8 +519,16 @@ export function UploadWorkbench() {
 
       {/* Toast & Error banners */}
       {toast && (
-        <div className="bg-[#14171f] px-4 py-2 text-center text-xs font-semibold text-white">
-          {toast}
+        <div className="sticky top-16 z-20 flex items-center justify-center gap-3 bg-[#14171f] px-4 py-2 text-center text-xs font-semibold text-white">
+          <span className="truncate">{toast.msg}</span>
+          {toast.docId && (
+            <Link
+              href={`/studio/${toast.docId}`}
+              className="shrink-0 rounded-full bg-[#23c2a2] px-3 py-0.5 text-[11px] font-bold text-white transition hover:bg-[#1aa88b]"
+            >
+              فتح الآن
+            </Link>
+          )}
         </div>
       )}
       {error && (
@@ -471,6 +559,15 @@ export function UploadWorkbench() {
           </div>
         ) : (
           <div className="grid grid-cols-2 gap-x-4 gap-y-7 sm:grid-cols-3 sm:gap-x-6 md:grid-cols-4 lg:grid-cols-5">
+            {pendingUploads.map((item) => (
+              <UploadingDocCard
+                key={item.tempId}
+                item={item}
+                onCancel={() => cancelOrRemovePending(item.tempId)}
+                onRetry={() => retryPendingUpload(item.tempId)}
+              />
+            ))}
+
             {filteredDocs.map((doc) => (
               <LibraryDocCard
                 key={doc.id}
@@ -573,38 +670,6 @@ export function UploadWorkbench() {
           />
         </div>
       </nav>
-
-      {/* ---------- Instant Upload Progress Modal ---------- */}
-      {uploading && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl animate-fade-up">
-            <div className="flex items-center gap-3">
-              <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#ebfbf7] text-[#1cad90]">
-                <Loader2 className="h-6 w-6 animate-spin" />
-              </span>
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-bold text-[#14171f]">{uploadName}</p>
-                <p className="mt-0.5 text-xs text-gray-500">{uploadStage}</p>
-              </div>
-            </div>
-            <div className="mt-4 h-2.5 overflow-hidden rounded-full bg-gray-100">
-              <div
-                className="h-full rounded-full bg-[#23c2a2] transition-all duration-200"
-                style={{ width: `${uploadPct}%` }}
-              />
-            </div>
-            <div className="mt-4 flex justify-end">
-              <button
-                type="button"
-                onClick={() => abortRef.current?.abort()}
-                className="rounded-full px-4 py-1.5 text-xs font-bold text-rose-600 hover:bg-rose-50"
-              >
-                إلغاء
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* ---------- Settings Sheet ("أكثر") ---------- */}
       {settingsSheetOpen && (
@@ -794,6 +859,136 @@ export function UploadWorkbench() {
   );
 }
 
+/** Optimistic Uploading Card inserted immediately (0ms) into the vFlat Library Container Grid */
+function UploadingDocCard({
+  item,
+  onCancel,
+  onRetry,
+}: {
+  item: PendingUpload;
+  onCancel: () => void;
+  onRetry: () => void;
+}) {
+  const isError = item.stage === "error";
+  const isFinalizing = item.stage === "finalizing";
+  const radius = 26;
+  const circumference = 2 * Math.PI * radius;
+  const offset = circumference - (Math.min(100, Math.max(0, item.pct)) / 100) * circumference;
+  const speedText = formatSpeed(item.speedBps);
+
+  return (
+    <div className="flex flex-col animate-fade-up">
+      <div
+        className={`vflat-page-card relative aspect-[3/4.08] w-full overflow-hidden rounded-[14px] p-1.5 ${
+          isError ? "!border-rose-300 bg-rose-50/40" : "!border-[#23c2a2]/60"
+        }`}
+      >
+        <div
+          className={`flex h-full w-full flex-col items-center justify-center rounded-[9px] p-3 text-center ${
+            isError
+              ? "bg-rose-50/70"
+              : "bg-gradient-to-b from-[#f4fcf9] via-[#f8fafc] to-[#eff8f5]"
+          }`}
+        >
+          {isError ? (
+            <>
+              <span className="flex h-12 w-12 items-center justify-center rounded-full bg-rose-100 text-rose-600">
+                <AlertCircle className="h-6 w-6" />
+              </span>
+              <p className="mt-2.5 line-clamp-2 text-[11px] font-bold text-rose-700">
+                {item.errorMsg || "تعذّر رفع الملف"}
+              </p>
+              <button
+                type="button"
+                onClick={onRetry}
+                className="mt-2.5 inline-flex items-center gap-1 rounded-full bg-[#23c2a2] px-3 py-1 text-[11px] font-bold text-white shadow-xs transition hover:bg-[#1aa88b]"
+              >
+                <RefreshCw className="h-3 w-3" />
+                <span>إعادة المحاولة</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <div className="relative flex h-16 w-16 items-center justify-center">
+                <svg className="h-16 w-16 -rotate-90" viewBox="0 0 64 64">
+                  <circle
+                    cx="32"
+                    cy="32"
+                    r={radius}
+                    fill="none"
+                    stroke="#e5e7eb"
+                    strokeWidth="4.5"
+                  />
+                  <circle
+                    cx="32"
+                    cy="32"
+                    r={radius}
+                    fill="none"
+                    stroke="#23c2a2"
+                    strokeWidth="4.5"
+                    strokeLinecap="round"
+                    strokeDasharray={circumference}
+                    strokeDashoffset={offset}
+                    className="transition-all duration-150"
+                  />
+                </svg>
+                <span className="absolute text-xs font-extrabold tabular-nums text-[#158d75]">
+                  {isFinalizing ? (
+                    <Loader2 className="h-4 w-4 animate-spin text-[#23c2a2]" />
+                  ) : (
+                    `${item.pct}%`
+                  )}
+                </span>
+              </div>
+
+              <p className="mt-2.5 text-[11px] font-bold text-[#158d75]">
+                {isFinalizing ? "جاري الإدراج..." : "جاري الرفع السريع"}
+              </p>
+              <p className="mt-0.5 text-[10px] font-medium tabular-nums text-gray-500">
+                {formatBytes(item.uploadedBytes)} / {formatBytes(item.totalBytes)}
+              </p>
+              {speedText && !isFinalizing && (
+                <p className="mt-0.5 text-[10px] font-semibold tabular-nums text-[#1cad90]">
+                  {speedText}
+                </p>
+              )}
+
+              {/* Slim live bottom bar */}
+              <div className="absolute inset-x-3 bottom-3 h-1.5 overflow-hidden rounded-full bg-gray-200/80">
+                <div
+                  className="h-full rounded-full bg-[#23c2a2] transition-all duration-150"
+                  style={{ width: `${item.pct}%` }}
+                />
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Cancel / Dismiss button */}
+        <button
+          type="button"
+          onClick={onCancel}
+          title={isError ? "إزالة" : "إلغاء الرفع"}
+          className="absolute left-2.5 top-2.5 flex h-6 w-6 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-xs transition hover:bg-rose-600"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+
+      <div className="mt-2.5 px-0.5 text-right">
+        <p className="truncate text-[15px] font-bold text-[#181b22]">{item.title}</p>
+        <div className="mt-1 flex items-center gap-1.5 text-[12px] font-medium text-[#1cad90]">
+          {isError ? (
+            <span className="text-rose-600">فشل الاستيراد</span>
+          ) : (
+            <span>{isFinalizing ? "جاري حفظ الصفحات..." : `جاري الرفع (${item.pct}%)`}</span>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** Single Document Container Card in the vFlat Library (matches Screenshot 1!) */
 function LibraryDocCard({
   doc,
@@ -808,8 +1003,13 @@ function LibraryDocCard({
 }) {
   const [coverFailed, setCoverFailed] = useState(false);
   const active = ACTIVE_STATES.includes(doc.status);
+  const isStaging = doc.status === "queued" || doc.status === "ingesting";
   const pageCount = doc.total_pages || doc.source_page_count || 0;
   const expiry = formatTimeRemaining(doc.expires_at);
+
+  useEffect(() => {
+    setCoverFailed(false);
+  }, [doc.id, doc.done_pages, doc.status]);
 
   const containerInner = (
     <div
@@ -838,7 +1038,7 @@ function LibraryDocCard({
       {active && (
         <span className="absolute left-2.5 top-2.5 inline-flex items-center gap-1 rounded-full bg-black/70 px-2 py-0.5 text-[10px] font-bold text-white backdrop-blur-xs">
           <Loader2 className="h-3 w-3 animate-spin text-[#23c2a2]" />
-          {Math.round(doc.progress)}%
+          {isStaging ? "تجهيز..." : `${Math.round(doc.progress)}%`}
         </span>
       )}
 

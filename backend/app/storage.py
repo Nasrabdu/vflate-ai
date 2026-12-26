@@ -14,10 +14,13 @@ class LocalStorage:
         self.root.mkdir(parents=True, exist_ok=True)
 
     def path(self, key: str) -> Path:
-        p = (self.root / key).resolve()
-        if self.root not in p.parents and p != self.root:
+        root_str = os.path.abspath(str(self.root))
+        candidate = os.path.abspath(os.path.join(root_str, key))
+        norm_root = os.path.normcase(root_str)
+        norm_cand = os.path.normcase(candidate)
+        if norm_cand != norm_root and not norm_cand.startswith(norm_root + os.sep):
             raise ValueError("invalid storage key")
-        return p
+        return Path(candidate)
 
     def put_bytes(self, key: str, data: bytes) -> str:
         p = self.path(key)

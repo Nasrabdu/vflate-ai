@@ -200,12 +200,98 @@ export const api = {
     }),
 };
 
+class HttpUploadError extends Error {
+  status?: number;
+  constructor(message: string, status?: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function xhrUpload<T>(
+  path: string,
+  method: "POST" | "PUT",
+  body: Blob | FormData,
+  onUploadBytes?: (loaded: number, total: number) => void,
+  signal?: AbortSignal
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error("تم إلغاء الرفع"));
+      return;
+    }
+    const xhr = new XMLHttpRequest();
+    xhr.open(method, `${API_BASE}${path}`, true);
+    xhr.withCredentials = true;
+
+    const onAbort = () => {
+      xhr.abort();
+      reject(new Error("تم إلغاء الرفع"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const cleanup = () => {
+      signal?.removeEventListener("abort", onAbort);
+    };
+
+    xhr.upload.onprogress = (ev) => {
+      if (onUploadBytes) {
+        onUploadBytes(ev.loaded, ev.lengthComputable ? ev.total : 0);
+      }
+    };
+
+    xhr.onload = () => {
+      cleanup();
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText) as T);
+        } catch {
+          resolve({} as T);
+        }
+        return;
+      }
+      if (xhr.status === 401 && typeof window !== "undefined" && !path.startsWith("/api/v1/auth/")) {
+        window.dispatchEvent(new Event("vflate:unauthorized"));
+      }
+      let msg = `خطأ في الخادم (${xhr.status})`;
+      try {
+        const data = JSON.parse(xhr.responseText);
+        if (typeof data?.detail === "string") msg = data.detail;
+        else if (data?.detail) msg = JSON.stringify(data.detail);
+      } catch {
+        // ignore non-json error body
+      }
+      reject(new HttpUploadError(msg, xhr.status));
+    };
+
+    xhr.onerror = () => {
+      cleanup();
+      reject(new Error("تعذّر الاتصال بالخادم أثناء الرفع"));
+    };
+
+    xhr.onabort = () => {
+      cleanup();
+      reject(new Error("تم إلغاء الرفع"));
+    };
+
+    xhr.send(body);
+  });
+}
+
+export type UploadProgressCallback = (
+  pct: number,
+  uploadedBytes: number,
+  totalBytes: number,
+  speedBps?: number
+) => void;
+
 /**
- * Resumable chunked PDF upload (handles up to 1 GB / 1,000 pages cleanly with per-chunk retries).
+ * Parallel resumable chunked PDF upload with real-time byte-level XHR progress & auto-retries.
+ * Uses 4 concurrent chunk streams (adaptive 1–4 MB chunks) so mobile/WAN uploads saturate uplink cleanly.
  */
 export async function uploadPdfChunked(
   file: File,
-  onProgress?: (pct: number, uploadedBytes: number, totalBytes: number) => void,
+  onProgress?: UploadProgressCallback,
   signal?: AbortSignal
 ): Promise<{ upload_id: string; page_count: number }> {
   const init = await req<{ upload_id: string; chunk_size: number; total_chunks: number }>("/api/v1/uploads/init", {
@@ -214,46 +300,158 @@ export async function uploadPdfChunked(
     signal,
   });
 
-  let uploaded = 0;
-  for (let i = 0; i < init.total_chunks; i++) {
-    if (signal?.aborted) throw new Error("تم إلغاء الرفع");
-    const start = i * init.chunk_size;
+  const totalBytes = Math.max(1, file.size);
+  const chunkLoaded = new Array<number>(init.total_chunks).fill(0);
+  const startedAt = performance.now();
+  let lastEmit = 0;
+
+  const emitProgress = (force = false) => {
+    const now = performance.now();
+    if (!force && now - lastEmit < 60) return;
+    lastEmit = now;
+    let sum = 0;
+    for (let k = 0; k < chunkLoaded.length; k++) sum += chunkLoaded[k];
+    const clamped = Math.min(totalBytes, sum);
+    const elapsedSec = Math.max(0.15, (now - startedAt) / 1000);
+    const speedBps = clamped / elapsedSec;
+    const pct = Math.min(97, Math.max(1, Math.round((clamped / totalBytes) * 97)));
+    onProgress?.(pct, clamped, totalBytes, speedBps);
+  };
+
+  let nextIndex = 0;
+  let fatalErr: unknown = null;
+  const poolCtrl = new AbortController();
+  const forwardAbort = () => poolCtrl.abort();
+  signal?.addEventListener("abort", forwardAbort, { once: true });
+
+  const uploadOneChunk = async (idx: number) => {
+    const start = idx * init.chunk_size;
     const end = Math.min(file.size, start + init.chunk_size);
     const slice = file.slice(start, end);
+    const expectedLen = end - start;
 
     let lastErr: unknown = null;
     for (let attempt = 0; attempt < 3; attempt++) {
+      if (poolCtrl.signal.aborted) throw new Error("تم إلغاء الرفع");
       try {
-        const res = await fetch(`${API_BASE}/api/v1/uploads/${init.upload_id}/chunks/${i}`, {
-          method: "PUT",
-          credentials: "include",
-          body: slice,
-          signal,
-        });
-        if (!res.ok) {
-          const j = await res.json().catch(() => ({}));
-          throw new Error(j?.detail || `فشل رفع الجزء ${i + 1}`);
-        }
-        lastErr = null;
-        break;
+        await xhrUpload<{ received: number; total: number }>(
+          `/api/v1/uploads/${init.upload_id}/chunks/${idx}`,
+          "PUT",
+          slice,
+          (loaded) => {
+            chunkLoaded[idx] = Math.min(expectedLen, loaded);
+            emitProgress(false);
+          },
+          poolCtrl.signal
+        );
+        chunkLoaded[idx] = expectedLen;
+        emitProgress(true);
+        return;
       } catch (e) {
         lastErr = e;
-        if (signal?.aborted) throw e;
-        await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+        chunkLoaded[idx] = 0;
+        if (poolCtrl.signal.aborted || signal?.aborted) throw e;
+        // Do not retry permanent 4xx errors (e.g. invalid PDF header or size limit)
+        if (e instanceof HttpUploadError && e.status && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429) {
+          throw e;
+        }
+        await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
       }
     }
-    if (lastErr) throw lastErr;
+    throw lastErr;
+  };
 
-    uploaded = end;
-    onProgress?.(Math.min(99, Math.round((uploaded / file.size) * 100)), uploaded, file.size);
+  const concurrency = Math.min(4, Math.max(1, init.total_chunks));
+  const workers = Array.from({ length: concurrency }, async () => {
+    while (!fatalErr && !poolCtrl.signal.aborted) {
+      const idx = nextIndex++;
+      if (idx >= init.total_chunks) break;
+      try {
+        await uploadOneChunk(idx);
+      } catch (e) {
+        if (!fatalErr) {
+          fatalErr = e;
+          poolCtrl.abort();
+        }
+        break;
+      }
+    }
+  });
+
+  try {
+    await Promise.all(workers);
+  } finally {
+    signal?.removeEventListener("abort", forwardAbort);
   }
+  if (fatalErr) throw fatalErr;
+  if (signal?.aborted) throw new Error("تم إلغاء الرفع");
 
+  onProgress?.(98, file.size, file.size);
   const done = await req<{ upload_id: string; page_count: number }>(
     `/api/v1/uploads/${init.upload_id}/complete`,
     { method: "POST", signal }
   );
   onProgress?.(100, file.size, file.size);
   return done;
+}
+
+const DIRECT_IMPORT_MAX_BYTES = 4 * 1024 * 1024; // 4 MB single-request fast path
+
+/**
+ * Fastest end-to-end PDF import:
+ * - Client-side instant %PDF- validation (<1ms)
+ * - Single-request direct multipart XHR for <= 4 MB PDFs (1 HTTP round-trip)
+ * - 4-way parallel adaptive chunked XHR upload for > 4 MB PDFs (up to 1 GB)
+ */
+export async function fastImportPdf(
+  file: File,
+  title: string,
+  settings: ProcessingSettings,
+  onProgress?: UploadProgressCallback,
+  signal?: AbortSignal
+): Promise<DocumentOut> {
+  if (!file.name.toLowerCase().endsWith(".pdf")) {
+    throw new Error("يُرجى اختيار ملف بصيغة PDF فقط.");
+  }
+  // Instant client-side magic header check before sending any network bytes
+  try {
+    const head = await file.slice(0, 5).text();
+    if (!head.startsWith("%PDF-")) {
+      throw new Error("الملف ليس PDF صالحاً");
+    }
+  } catch (e) {
+    if (e instanceof Error && e.message === "الملف ليس PDF صالحاً") throw e;
+  }
+
+  if (file.size <= DIRECT_IMPORT_MAX_BYTES) {
+    const fd = new FormData();
+    fd.append("file", file, file.name);
+    fd.append("title", title);
+    fd.append("settings_json", JSON.stringify(settings));
+    const startedAt = performance.now();
+    const doc = await xhrUpload<DocumentOut>(
+      "/api/v1/documents/quick-import",
+      "POST",
+      fd,
+      (loaded, total) => {
+        const denom = Math.max(1, total || file.size);
+        const elapsedSec = Math.max(0.1, (performance.now() - startedAt) / 1000);
+        const pct = Math.min(98, Math.max(1, Math.round((loaded / denom) * 98)));
+        onProgress?.(pct, Math.min(file.size, loaded), file.size, loaded / elapsedSec);
+      },
+      signal
+    );
+    onProgress?.(100, file.size, file.size);
+    return doc;
+  }
+
+  const up = await uploadPdfChunked(file, onProgress, signal);
+  return api.createDocument(up.upload_id, title, settings);
+}
+
+export function formatSpeed(bytesPerSec?: number): string {
+  if (!bytesPerSec || !Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return "";
+  return `${formatBytes(bytesPerSec)}/ث`;
 }
 
 export function formatBytes(bytes: number): string {

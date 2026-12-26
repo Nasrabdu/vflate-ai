@@ -147,11 +147,9 @@ def handle_ingest(task: Task) -> None:
                         p.search_text = ""
                         p.avg_confidence = 1.0
                     elif p_type == "digital" and keep_digital and native_payload:
-                        # Fast path: native digital text already exists (0 OCR cost)
-                        thumb_bgr, _, _ = render_pdf_page_bgr(pdf_path, src_idx, dpi=140)
-                        save_preview_assets(doc.id, p.id, thumb_bgr, prefix="")
-                        save_preview_assets(doc.id, p.id, thumb_bgr, prefix="clean")
-                        p.width_px, p.height_px = thumb_bgr.shape[1], thumb_bgr.shape[0]
+                        # Fast path: native digital text already exists (0 OCR cost; thumbnails render lazily on demand)
+                        p.width_px = max(1, int(round(w_pt * 140.0 / 72.0)))
+                        p.height_px = max(1, int(round(h_pt * 140.0 / 72.0)))
                         p.raw_text = clean_ocr_text(native_payload["text"])
                         p.search_text = normalize_for_search(p.raw_text)
                         p.avg_confidence = 1.0
@@ -187,9 +185,9 @@ def handle_ingest(task: Task) -> None:
                             enqueued_any = True
                         created_pages.append(p)
 
-                # Commit every 20 pages so the frontend immediately sees pages & progress!
-                if (src_idx + 1) % 20 == 0:
-                    doc.total_pages = len(created_pages)
+                # Commit early after first 6 pages so the first screenful appears immediately, then every 20 pages
+                if (src_idx + 1) == 6 or (src_idx + 1) % 20 == 0:
+                    doc.total_pages = max(doc.source_page_count or 0, len(created_pages))
                     db.commit()
 
             doc.total_pages = len(created_pages)
@@ -518,7 +516,7 @@ def cpu_loop(worker_id: str) -> None:
         with SessionLocal() as db:
             tasks = queue.claim(db, worker_id, queues=["cpu"], limit=1)
         if not tasks:
-            _stop.wait(0.6)
+            _stop.wait(0.2)
             continue
         t = tasks[0]
         try:
