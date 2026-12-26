@@ -362,6 +362,43 @@ def _split_usage(meta: dict, model: str, weights: list[int]) -> list[dict]:
     return out_list
 
 
+def is_vertex_express_key(api_key: str) -> bool:
+    """Vertex AI Express Mode API keys begin with 'AQ.' and target aiplatform.googleapis.com."""
+    return (api_key or "").strip().startswith("AQ.")
+
+
+def gemini_model_candidates(model: str) -> list[str]:
+    """Return ordered model IDs with sensible preview/stable fallbacks if a model ID returns 404."""
+    mdl = (model or "gemini-2.5-flash").strip()
+    out: list[str] = [mdl]
+    fallback_map = {
+        "gemini-3.5-flash-lite": ["gemini-3.1-flash-lite-preview", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite", "gemini-2.5-flash"],
+        "gemini-3.1-flash-lite": ["gemini-3.1-flash-lite-preview", "gemini-2.5-flash-lite", "gemini-2.5-flash"],
+        "gemini-3.1-flash-lite-preview": ["gemini-3.1-flash-lite", "gemini-2.5-flash-lite", "gemini-2.5-flash"],
+        "gemini-3-flash": ["gemini-3-flash-preview", "gemini-2.5-flash"],
+        "gemini-3-flash-preview": ["gemini-3-flash", "gemini-2.5-flash"],
+        "gemini-2.5-flash-lite": ["gemini-2.5-flash"],
+    }
+    for cand in fallback_map.get(mdl, []):
+        if cand not in out:
+            out.append(cand)
+    if "gemini-2.5-flash" not in out:
+        out.append("gemini-2.5-flash")
+    return out
+
+
+def gemini_endpoint_urls(api_key: str, model: str, method: str) -> list[tuple[str, str]]:
+    """Build ordered (backend_name, url) list supporting both Vertex AI Express (AQ.) and AI Studio (AIza)."""
+    vertex_urls = [
+        ("vertex_v1beta1", f"https://aiplatform.googleapis.com/v1beta1/publishers/google/models/{model}:{method}"),
+        ("vertex_v1", f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:{method}"),
+    ]
+    aistudio_urls = [
+        ("aistudio_v1beta", f"https://generativelanguage.googleapis.com/v1beta/models/{model}:{method}"),
+    ]
+    return (vertex_urls + aistudio_urls) if is_vertex_express_key(api_key) else (aistudio_urls + vertex_urls)
+
+
 def _call_gemini_multi(
     prepared: list[tuple[bytes, tuple[float, float, float, float], str]],
     token_saver: bool,
@@ -403,7 +440,7 @@ def _call_gemini_multi(
     for idx, (jpg_bytes, _, _) in enumerate(prepared):
         if n > 1:
             parts_payload.append({"text": f"P{idx + 1}:"})
-        parts_payload.append({"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(jpg_bytes).decode("ascii")}})
+        parts_payload.append({"inlineData": {"mimeType": "image/jpeg", "data": base64.b64encode(jpg_bytes).decode("ascii")}})
 
     # Pick highest required mediaResolution across pages in the batch:
     # token_saver=True uses MEDIA_RESOLUTION_LOW (~280 tok) for sparse pages, MEDIA_RESOLUTION_MEDIUM (~560 tok) for dense books.
@@ -421,33 +458,53 @@ def _call_gemini_multi(
         gen_cfg["mediaResolution"] = "MEDIA_RESOLUTION_HIGH"
 
     model = get_gemini_model()
-    models_to_try = [model]
-    if model == "gemini-3.5-flash-lite":
-        models_to_try.append("gemini-3.1-flash-lite")
+    models_to_try = gemini_model_candidates(model)
 
-    payload = {"contents": [{"parts": parts_payload}], "generationConfig": gen_cfg}
     body = None
     used_model = model
     last_err = ""
     with httpx.Client(timeout=120.0) as client:
         for cand_model in models_to_try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand_model}:generateContent"
-            for attempt in range(3):
-                try:
-                    resp = client.post(url, headers={"x-goog-api-key": api_key}, json=payload)
-                except httpx.TimeoutException as te:
-                    last_err = f"timeout on {cand_model}: {te}"
-                    time.sleep(1.5 * (attempt + 1))
-                    continue
-                if resp.status_code in (429, 500, 502, 503, 504):
-                    last_err = f"Gemini API error ({resp.status_code}) on {cand_model}: {resp.text[:240]}"
-                    time.sleep(1.5 * (2**attempt))
-                    continue
-                if resp.status_code >= 400:
-                    raise RuntimeError(f"Gemini API error ({resp.status_code}): {resp.text[:300]}")
-                body = resp.json()
-                used_model = cand_model
-                break
+            for backend_name, url in gemini_endpoint_urls(api_key, cand_model, "generateContent"):
+                active_cfg = dict(gen_cfg)
+                if backend_name == "vertex_v1":
+                    # Vertex v1 stable schema may reject preview-only mediaResolution field
+                    active_cfg.pop("mediaResolution", None)
+                payload = {"contents": [{"role": "user", "parts": parts_payload}], "generationConfig": active_cfg}
+
+                move_next_endpoint = False
+                for attempt in range(3):
+                    try:
+                        resp = client.post(
+                            url,
+                            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                            json=payload,
+                        )
+                    except httpx.TimeoutException as te:
+                        last_err = f"timeout on {cand_model} ({backend_name}): {te}"
+                        time.sleep(1.5 * (attempt + 1))
+                        continue
+                    if resp.status_code in (429, 500, 502, 503, 504):
+                        last_err = f"Gemini API error ({resp.status_code}) on {cand_model}: {resp.text[:240]}"
+                        time.sleep(1.5 * (2**attempt))
+                        continue
+                    if resp.status_code == 400 and "mediaresolution" in resp.text.lower() and "mediaResolution" in active_cfg:
+                        active_cfg.pop("mediaResolution", None)
+                        payload = {"contents": [{"role": "user", "parts": parts_payload}], "generationConfig": active_cfg}
+                        continue
+                    if resp.status_code in (401, 403, 404):
+                        last_err = f"Gemini API ({resp.status_code}) on {cand_model}/{backend_name}: {resp.text[:240]}"
+                        move_next_endpoint = True
+                        break
+                    if resp.status_code >= 400:
+                        raise RuntimeError(f"Gemini API error ({resp.status_code}): {resp.text[:300]}")
+                    body = resp.json()
+                    used_model = cand_model
+                    break
+                if body is not None:
+                    break
+                if not move_next_endpoint:
+                    break
             if body is not None:
                 break
     if body is None:

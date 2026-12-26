@@ -61,7 +61,7 @@ export function ApiKeysModal({
   // Form inputs (never prefilled with raw keys — backend never sends raw keys!)
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [showKey, setShowKey] = useState(false);
-  const [geminiModel, setGeminiModel] = useState("gemini-3.5-flash-lite");
+  const [geminiModel, setGeminiModel] = useState("gemini-2.5-flash");
   const [azureEndpoint, setAzureEndpoint] = useState("");
   const [verifyBeforeSave, setVerifyBeforeSave] = useState(true);
 

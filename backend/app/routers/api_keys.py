@@ -82,23 +82,57 @@ def _build_status(db: Session) -> dict:
 
 
 def _verify_gemini(api_key: str, model: str) -> tuple[bool, str]:
+    from ..ocr.cloud_providers import gemini_endpoint_urls, gemini_model_candidates, is_vertex_express_key
+
     key = api_key.strip()
     if not key:
         return False, "لم يتم إدخال مفتاح Gemini API."
-    mdl = (model or "gemini-3.5-flash-lite").strip()
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}"
+    mdl = (model or "gemini-2.5-flash").strip()
+    candidates = gemini_model_candidates(mdl)
+    is_vertex = is_vertex_express_key(key)
+    ping_body = {"contents": [{"role": "user", "parts": [{"text": "ping"}]}]}
+
+    last_status = 0
+    saw_auth_error = False
     try:
-        with httpx.Client(timeout=15.0) as client:
-            resp = client.get(url, headers={"x-goog-api-key": key})
-        if resp.status_code == 200:
-            data = resp.json()
-            display = data.get("displayName") or mdl
-            return True, f"المفتاح صالح ومتصل بنجاح بنموذج {display} (0 توكن للاختبار)."
-        if resp.status_code in (400, 401, 403):
-            return False, "مفتاح Gemini API غير صالح أو لا يملك صلاحية الوصول."
-        if resp.status_code == 404:
-            return False, f"النموذج ({mdl}) غير متاح لهذا المفتاح — جرّب gemini-3.5-flash-lite أو gemini-2.5-flash."
-        return False, f"استجابة غير متوقعة من Gemini (HTTP {resp.status_code})."
+        with httpx.Client(timeout=20.0) as client:
+            for cand in candidates:
+                for backend_name, url in gemini_endpoint_urls(key, cand, "countTokens"):
+                    if backend_name == "aistudio_v1beta" and not is_vertex:
+                        # Zero-token metadata GET for standard AI Studio keys
+                        get_url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand}"
+                        resp = client.get(get_url, headers={"x-goog-api-key": key})
+                    else:
+                        # Zero-generation-token countTokens check (works for Vertex AI Express AQ. keys & AI Studio)
+                        resp = client.post(
+                            url,
+                            headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                            json=ping_body,
+                        )
+                    last_status = resp.status_code
+                    if resp.status_code == 200:
+                        via = "Vertex AI Express" if backend_name.startswith("vertex") else "Google AI Studio"
+                        if cand == mdl:
+                            return True, f"المفتاح صالح ومتصل بنجاح عبر {via} بنموذج {cand} (0 توكن للاختبار)."
+                        return (
+                            True,
+                            f"المفتاح صالح ومتصل عبر {via} (النموذج {mdl} غير متاح لهذا المفتاح، وسيتم استخدام {cand} تلقائياً).",
+                        )
+                    if resp.status_code in (401, 403):
+                        saw_auth_error = True
+                        continue
+                    if resp.status_code == 400:
+                        low = resp.text.lower()
+                        if "api key" in low or "api_key" in low or "credential" in low or "invalid" in low:
+                            saw_auth_error = True
+                        continue
+                    if resp.status_code == 404:
+                        continue
+        if saw_auth_error:
+            return False, "مفتاح Gemini API غير صالح أو لا يملك صلاحية الوصول (تم فحص Vertex AI و AI Studio)."
+        if last_status == 404:
+            return False, f"النموذج ({mdl}) غير متاح لهذا المفتاح — جرّب gemini-2.5-flash أو gemini-2.5-flash-lite."
+        return False, f"استجابة غير متوقعة من خادم Gemini (HTTP {last_status})."
     except httpx.TimeoutException:
         return False, "انتهت مهلة الاتصال بخادم Gemini — تحقق من الإنترنت."
     except Exception as e:  # noqa: BLE001
