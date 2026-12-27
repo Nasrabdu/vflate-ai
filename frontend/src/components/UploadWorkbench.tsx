@@ -19,6 +19,7 @@ import {
   MoreVertical,
   RefreshCw,
   Search,
+  Smartphone,
   Target,
   Trash2,
   X,
@@ -33,6 +34,7 @@ import {
   formatSpeed,
   formatTimeRemaining,
 } from "@/lib/api";
+import { BROWSER_GEMINI_EVENT, hydrateBrowserEngines } from "@/lib/browserGemini";
 import type {
   DocumentOut,
   EngineInfo,
@@ -201,12 +203,13 @@ export function UploadWorkbench() {
     api
       .getEngines()
       .then((res) => {
-        setEngines(res.engines);
+        const list = hydrateBrowserEngines(res.engines);
+        setEngines(list);
         setMaxPages(res.limits.max_pages);
-        const firstAvail = res.engines.find((e) => e.available);
+        const firstAvail = list.find((e) => e.available);
         if (firstAvail) {
           setSettings((prev) => {
-            const curAvail = res.engines.find((e) => e.id === prev.ocr_engine)?.available;
+            const curAvail = list.find((e) => e.id === prev.ocr_engine)?.available;
             return curAvail ? prev : { ...prev, ocr_engine: firstAvail.id };
           });
         }
@@ -221,10 +224,14 @@ export function UploadWorkbench() {
     } catch {}
 
     refreshEngines();
+    window.addEventListener(BROWSER_GEMINI_EVENT, refreshEngines);
 
     refreshDocs();
     const t = setInterval(refreshDocs, 4000);
-    return () => clearInterval(t);
+    return () => {
+      clearInterval(t);
+      window.removeEventListener(BROWSER_GEMINI_EVENT, refreshEngines);
+    };
   }, [refreshDocs, refreshEngines]);
 
   const updateSettings = (patch: Partial<ProcessingSettings>) => {
@@ -744,6 +751,7 @@ export function UploadWorkbench() {
                   {(engines.length > 0
                     ? engines
                     : [
+                        { id: "gemini_browser" as OcrEngineId, name: "Gemini مباشر من جهازك", kind: "browser" as const, available: false, description: "" },
                         { id: "mistral_ocr" as OcrEngineId, name: "Mistral OCR (ممتاز للعربي)", kind: "cloud" as const, available: false, description: "" },
                         { id: "openrouter" as OcrEngineId, name: "OpenRouter (Gemini / Qwen)", kind: "cloud" as const, available: false, description: "" },
                         { id: "gemini_hybrid" as OcrEngineId, name: "Gemini API", kind: "cloud" as const, available: false, description: "" },
@@ -762,7 +770,9 @@ export function UploadWorkbench() {
                         }`}
                       >
                         <span className="flex items-center gap-2">
-                          {eng.kind === "cloud" ? (
+                          {eng.kind === "browser" ? (
+                            <Smartphone className="h-4 w-4 text-[#1cad90]" />
+                          ) : eng.kind === "cloud" ? (
                             <Cloud className="h-4 w-4 text-sky-500" />
                           ) : eng.id === "qari_hybrid" ? (
                             <Target className="h-4 w-4 text-[#1cad90]" />
@@ -820,7 +830,9 @@ export function UploadWorkbench() {
                 </button>
               </div>
 
-              {(settings.ocr_engine === "gemini_hybrid" || settings.ocr_engine === "openrouter") && (
+              {(settings.ocr_engine === "gemini_browser" ||
+                settings.ocr_engine === "gemini_hybrid" ||
+                settings.ocr_engine === "openrouter") && (
                 <SmartOcrSaverPanel
                   tokenSaver={Boolean(settings.token_saver ?? true)}
                   textOnly={Boolean(settings.text_only ?? false)}

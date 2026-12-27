@@ -15,12 +15,22 @@ from PIL import Image
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from ..arabic import clean_ocr_text, is_rtl_text, normalize_for_search
 from ..config import get_settings
 from ..db import get_db
-from ..models import Document, Page, Task, Upload, utcnow
+from ..models import Document, Page, Task, TokenUsage, Upload, utcnow
+from ..ocr.base import OCRLine, build_ocr_result, clamp_bbox, split_line_to_words
 from ..ocr.router import is_engine_available, queue_for_engine
 from ..pipeline.processor import render_pdf_page_bgr
-from ..schemas import PRESETS, DocumentCreate, DocumentOut, DocumentPatch, ProcessingSettings, RunOcrIn
+from ..schemas import (
+    PRESETS,
+    BrowserOcrSubmitIn,
+    DocumentCreate,
+    DocumentOut,
+    DocumentPatch,
+    ProcessingSettings,
+    RunOcrIn,
+)
 from ..services import queue
 from ..services.pdf_validate import validate_pdf
 from ..storage import doc_prefix, get_storage, page_key, source_key, upload_dir
@@ -289,6 +299,11 @@ def run_ocr_on_document(doc_id: str, body: RunOcrIn, db: Session = Depends(get_d
     mode = get_ocr_mode(db=db)
     default_eng = "gemini_hybrid" if mode == "cloud_only" else "surya"
     engine = body.ocr_engine or doc_s.get("ocr_engine") or default_eng
+    if engine == "gemini_browser":
+        raise HTTPException(
+            422,
+            "محرك «Gemini مباشر من جهازك» يعمل مباشرة من متصفح جهازك — استخدم زر بدء الاستخراج من الواجهة.",
+        )
     if not is_engine_available(engine):
         if engine in ("surya", "qari_hybrid"):
             if mode == "cloud_only":
@@ -364,6 +379,153 @@ def run_ocr_on_document(doc_id: str, body: RunOcrIn, db: Session = Depends(get_d
     d.status = "processing"
     d.finished_at = None
     queue.log_event(db, d.id, "ocr_started", f"بدء استخراج النص ({engine}) لـ {len(targets)} صفحة")
+    db.commit()
+    return to_out(db, d)
+
+
+@router.post("/{doc_id}/browser-ocr-results", response_model=DocumentOut)
+def submit_browser_ocr_results(doc_id: str, body: BrowserOcrSubmitIn, db: Session = Depends(get_db)):
+    """Save OCR results produced directly by the user's browser (Client-Side Direct Gemini OCR)."""
+    d = get_doc_or_404(db, doc_id)
+    st = get_storage()
+    saved_count = 0
+
+    for item in body.results:
+        page = db.get(Page, item.page_id)
+        if not page or page.document_id != d.id or page.deleted:
+            continue
+
+        # Cancel any stale queued/running server OCR tasks for this page
+        db.query(Task).filter(
+            Task.page_id == page.id,
+            Task.kind == "ocr_page",
+            Task.status.in_(["pending", "running"]),
+        ).update({"status": "cancelled"}, synchronize_session=False)
+
+        ocr_lines: list[OCRLine] = []
+        if item.lines:
+            n = max(1, len(item.lines))
+            for idx, ln in enumerate(item.lines):
+                txt = clean_ocr_text(ln.text)
+                if not txt:
+                    continue
+                if ln.bbox and len(ln.bbox) == 4:
+                    bbox = clamp_bbox([float(v) for v in ln.bbox])
+                else:
+                    bbox = clamp_bbox([0.04, idx / n, 0.96, (idx + 1) / n])
+                conf = max(0.0, min(1.0, float(ln.confidence or 0.97)))
+                ocr_lines.append(
+                    OCRLine(
+                        text=txt,
+                        bbox=bbox,
+                        confidence=conf,
+                        rtl=is_rtl_text(txt),
+                        words=split_line_to_words(txt, bbox, conf),
+                    )
+                )
+        elif item.raw_text:
+            raw_lines = [clean_ocr_text(s) for s in item.raw_text.splitlines() if clean_ocr_text(s)]
+            n = max(1, len(raw_lines))
+            for idx, txt in enumerate(raw_lines):
+                bbox = clamp_bbox([0.04, idx / n, 0.96, (idx + 1) / n])
+                ocr_lines.append(
+                    OCRLine(
+                        text=txt,
+                        bbox=bbox,
+                        confidence=0.97,
+                        rtl=is_rtl_text(txt),
+                        words=split_line_to_words(txt, bbox, 0.97),
+                    )
+                )
+
+        usage_dict: dict = {
+            "model": item.model or "gemini-3.5-flash-lite",
+            "prompt_tokens": max(0, int(item.prompt_tokens)),
+            "output_tokens": max(0, int(item.output_tokens)),
+            "thoughts_tokens": max(0, int(item.thoughts_tokens)),
+            "total_tokens": max(0, int(item.total_tokens)),
+        }
+        if item.skipped_blank:
+            usage_dict["skipped_blank"] = True
+
+        res = build_ocr_result(ocr_lines, engine="gemini_browser", usage=usage_dict)
+        st.put_bytes(
+            page_key(d.id, page.id, "ocr.json"),
+            json.dumps(res.to_dict(), ensure_ascii=False).encode("utf-8"),
+        )
+        page.raw_text = clean_ocr_text(res.text)
+        page.search_text = normalize_for_search(page.raw_text)
+        page.avg_confidence = round(float(res.avg_confidence), 4)
+        page.ocr_engine = "gemini_browser"
+        page.status = "done"
+        page.error = None
+        page.text_edited = False
+
+        total_t = usage_dict["total_tokens"]
+        page.timings = {
+            **(page.timings or {}),
+            "ocr_s": round(max(0.0, float(item.elapsed_s)), 3),
+            **({"tokens": total_t, "token_usage": usage_dict} if total_t > 0 else {}),
+        }
+        if total_t > 0:
+            db.add(
+                TokenUsage(
+                    document_id=d.id,
+                    document_title=d.title,
+                    page_id=page.id,
+                    page_number=int(page.source_index) + 1,
+                    engine="gemini_browser",
+                    model=usage_dict["model"],
+                    prompt_tokens=usage_dict["prompt_tokens"],
+                    output_tokens=usage_dict["output_tokens"],
+                    thoughts_tokens=usage_dict["thoughts_tokens"],
+                    total_tokens=total_t,
+                )
+            )
+        saved_count += 1
+
+    # Flush updated page statuses before recounting document progress/assembly state
+    db.flush()
+
+    # Recompute document counters accurately
+    d.done_pages = (
+        db.query(func.count(Page.id))
+        .filter(Page.document_id == d.id, Page.deleted.is_(False), Page.status.in_(["done", "enhanced"]))
+        .scalar()
+        or 0
+    )
+    d.failed_pages = (
+        db.query(func.count(Page.id))
+        .filter(Page.document_id == d.id, Page.deleted.is_(False), Page.status == "failed")
+        .scalar()
+        or 0
+    )
+
+    if saved_count > 0:
+        queue.log_event(
+            db,
+            d.id,
+            "browser_ocr_saved",
+            f"تم حفظ نص {saved_count} صفحة عبر Gemini من متصفح جهازك",
+        )
+
+    if body.finalize and d.status != "cancelled":
+        active_left = (
+            db.query(func.count(Page.id))
+            .filter(
+                Page.document_id == d.id,
+                Page.deleted.is_(False),
+                Page.status.in_(["pending", "processing", "ocr_pending", "ocr"]),
+            )
+            .scalar()
+            or 0
+        )
+        if active_left == 0:
+            d.status = "assembling"
+            d.finished_at = None
+            queue.enqueue(db, "assemble", "cpu", document_id=d.id, priority=5)
+            queue.log_event(db, d.id, "assembling", "جاري تجميع ملف PDF القابل للبحث بعد استخراج النص من متصفحك")
+
     db.commit()
     return to_out(db, d)
 

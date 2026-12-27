@@ -6,7 +6,16 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-OcrEngine = Literal["surya", "qari_hybrid", "mistral_ocr", "openrouter", "google_vision", "azure_read", "gemini_hybrid"]
+OcrEngine = Literal[
+    "surya",
+    "qari_hybrid",
+    "gemini_browser",
+    "mistral_ocr",
+    "openrouter",
+    "google_vision",
+    "azure_read",
+    "gemini_hybrid",
+]
 ColorMode = Literal["original", "color", "gray", "bw"]
 
 
@@ -153,3 +162,27 @@ class ExportOut(BaseModel):
     size_bytes: int
     error: str | None
     created_at: datetime
+
+
+class BrowserOcrLineIn(BaseModel):
+    text: str
+    bbox: list[float] | None = None
+    confidence: float = 0.97
+
+
+class BrowserOcrPageResultIn(BaseModel):
+    page_id: str
+    lines: list[BrowserOcrLineIn] = Field(default_factory=list)
+    raw_text: str | None = None
+    model: str = "gemini-3.5-flash-lite"
+    prompt_tokens: int = 0
+    output_tokens: int = 0
+    thoughts_tokens: int = 0
+    total_tokens: int = 0
+    elapsed_s: float = 0.0
+    skipped_blank: bool = False
+
+
+class BrowserOcrSubmitIn(BaseModel):
+    results: list[BrowserOcrPageResultIn] = Field(default_factory=list)
+    finalize: bool = False

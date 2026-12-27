@@ -146,6 +146,13 @@ def engines():
 
     cloud_engines = [
         {
+            "id": "gemini_browser",
+            "name": "Gemini مباشر من جهازك (مجاني وسريع)",
+            "kind": "browser",
+            "available": False,
+            "description": "يتصل بـ Gemini المجاني مباشرة من متصفح جوالك أو كمبيوترك بدون قيود السيرفر (تجميع 2–4 صفحات)",
+        },
+        {
             "id": "mistral_ocr",
             "name": "Mistral OCR (ممتاز للعربي — يعمل في أوروبا)",
             "kind": "cloud",

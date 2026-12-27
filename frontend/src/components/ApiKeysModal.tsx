@@ -12,11 +12,22 @@ import {
   Loader2,
   Lock,
   ShieldCheck,
+  Smartphone,
   Sparkles,
   Trash2,
   X,
 } from "lucide-react";
 import { api, formatBytes } from "@/lib/api";
+import {
+  BROWSER_GEMINI_MODELS,
+  clearBrowserGeminiKey,
+  getBrowserGeminiKey,
+  getBrowserGeminiModel,
+  maskBrowserGeminiKey,
+  setBrowserGeminiKey,
+  setBrowserGeminiModel,
+  testBrowserGeminiKey,
+} from "@/lib/browserGemini";
 import type { ApiKeysStatus, ApiProviderId, StorageStatus } from "@/lib/types";
 
 const PROVIDERS: {
@@ -27,12 +38,23 @@ const PROVIDERS: {
   keyPlaceholder: string;
   signupUrl?: string;
   signupLabel?: string;
+  isBrowserLocal?: boolean;
 }[] = [
+  {
+    id: "gemini_browser",
+    shortLabel: "جهازك",
+    title: "Gemini مباشر من جهازك (مجاني وسريع)",
+    subtitle: "يعمل من متصفح جوالك أو كمبيوترك مباشرة بدون قيود السيرفر — الأسرع للعربي مع تجميع 2–4 صفحات",
+    keyPlaceholder: "AIza... أو AQ.Ab8R...",
+    signupUrl: "https://aistudio.google.com/apikey",
+    signupLabel: "إنشاء مفتاح Gemini مجاني في Google AI Studio",
+    isBrowserLocal: true,
+  },
   {
     id: "mistral_ocr",
     shortLabel: "Mistral",
-    title: "Mistral OCR (موصى به لسيرفر أوروبا)",
-    subtitle: "مجاني للبدء بدون بطاقة، ممتاز للكتب العربية والجداول وبدون أي حظر أوروبي",
+    title: "Mistral OCR (للسيرفر في أوروبا)",
+    subtitle: "مجاني للبدء (بعد تفعيل خطة Experiment) ويعمل بالخلفية من السيرفر",
     keyPlaceholder: "مفتاح API من console.mistral.ai",
     signupUrl: "https://console.mistral.ai/api-keys/",
     signupLabel: "إنشاء مفتاح مجاني في console.mistral.ai",
@@ -48,9 +70,9 @@ const PROVIDERS: {
   },
   {
     id: "gemini",
-    shortLabel: "Gemini",
-    title: "Gemini API المباشر",
-    subtitle: "استخراج فائق الدقة مع توفير التوكن وتجميع 2–4 صفحات",
+    shortLabel: "Gemini خادم",
+    title: "Gemini API على السيرفر (للحسابات المدفوعة / Vertex)",
+    subtitle: "يُشغّل Gemini بالخلفية من السيرفر (يتطلب فوترة مفعّلة أو Vertex AI في أوروبا)",
     keyPlaceholder: "AIza... أو AQ.Ab8R...",
   },
   {
@@ -73,14 +95,20 @@ export function ApiKeysModal({
   open,
   onClose,
   onUpdated,
+  initialTab,
 }: {
   open: boolean;
   onClose: () => void;
   onUpdated?: () => void;
+  initialTab?: ApiProviderId;
 }) {
   const [status, setStatus] = useState<ApiKeysStatus | null>(null);
   const [loading, setLoading] = useState(false);
-  const [activeTab, setActiveTab] = useState<ApiProviderId>("mistral_ocr");
+  const [activeTab, setActiveTab] = useState<ApiProviderId>(initialTab || "gemini_browser");
+
+  // Browser-local Gemini key status (stored ONLY in this device's browser, never sent to VPS)
+  const [browserKeySaved, setBrowserKeySaved] = useState("");
+  const [browserModel, setBrowserModel] = useState("gemini-3.5-flash-lite");
 
   // Form inputs (never prefilled with raw keys — backend never sends raw keys!)
   const [apiKeyInput, setApiKeyInput] = useState("");
@@ -96,7 +124,13 @@ export function ApiKeysModal({
   const [deleting, setDeleting] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
+  const syncBrowserLocal = useCallback(() => {
+    setBrowserKeySaved(getBrowserGeminiKey());
+    setBrowserModel(getBrowserGeminiModel());
+  }, []);
+
   const loadStatus = useCallback(async () => {
+    syncBrowserLocal();
     setLoading(true);
     try {
       const data = await api.getApiKeys();
@@ -110,16 +144,17 @@ export function ApiKeysModal({
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [syncBrowserLocal]);
 
   useEffect(() => {
     if (open) {
+      if (initialTab) setActiveTab(initialTab);
       setFeedback(null);
       setApiKeyInput("");
       setShowKey(false);
       loadStatus();
     }
-  }, [open, loadStatus]);
+  }, [open, initialTab, loadStatus]);
 
   const switchTab = (tab: ApiProviderId) => {
     setActiveTab(tab);
@@ -130,22 +165,69 @@ export function ApiKeysModal({
 
   if (!open) return null;
 
-  const curProvider = status?.providers[activeTab];
+  const isBrowserTab = activeTab === "gemini_browser";
+  const curProvider = isBrowserTab
+    ? {
+        configured: Boolean(browserKeySaved),
+        source: (browserKeySaved ? "saved" : "none") as "saved" | "env" | "none",
+        masked_key: maskBrowserGeminiKey(browserKeySaved),
+        model: browserModel,
+        updated_at: null,
+      }
+    : status?.providers[activeTab];
   const curMeta = PROVIDERS.find((p) => p.id === activeTab)!;
 
   const activeModel =
-    activeTab === "mistral_ocr"
-      ? mistralModel
-      : activeTab === "openrouter"
-        ? openrouterModel
-        : activeTab === "gemini"
-          ? geminiModel
-          : undefined;
+    activeTab === "gemini_browser"
+      ? browserModel
+      : activeTab === "mistral_ocr"
+        ? mistralModel
+        : activeTab === "openrouter"
+          ? openrouterModel
+          : activeTab === "gemini"
+            ? geminiModel
+            : undefined;
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
     const trimmedKey = apiKeyInput.trim();
+
+    if (isBrowserTab) {
+      const effectiveKey = trimmedKey || browserKeySaved;
+      if (!effectiveKey) {
+        setFeedback({ ok: false, text: "يرجى لصق مفتاح Gemini المجاني أولاً." });
+        return;
+      }
+      setSaving(true);
+      try {
+        let modelToSave = browserModel;
+        if (verifyBeforeSave && trimmedKey) {
+          const check = await testBrowserGeminiKey(trimmedKey, browserModel);
+          if (!check.ok) {
+            setFeedback({ ok: false, text: check.message });
+            return;
+          }
+          if (check.model) modelToSave = check.model;
+        }
+        if (trimmedKey) setBrowserGeminiKey(trimmedKey);
+        setBrowserGeminiModel(modelToSave);
+        syncBrowserLocal();
+        setApiKeyInput("");
+        setShowKey(false);
+        setFeedback({
+          ok: true,
+          text: trimmedKey
+            ? `تم حفظ مفتاح Gemini على جهازك وتفعيله فوراً بنموذج ${modelToSave} — جاهز للاستخراج المباشر!`
+            : `تم تحديث النموذج إلى ${modelToSave} بنجاح.`,
+        });
+        onUpdated?.();
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+
     if (
       (activeTab === "mistral_ocr" || activeTab === "openrouter" || activeTab === "gemini") &&
       !trimmedKey &&
@@ -192,6 +274,11 @@ export function ApiKeysModal({
     setFeedback(null);
     setTesting(true);
     try {
+      if (isBrowserTab) {
+        const res = await testBrowserGeminiKey(apiKeyInput.trim() || browserKeySaved, browserModel);
+        setFeedback({ ok: res.ok, text: res.message });
+        return;
+      }
       const res = await api.testApiKey(activeTab, {
         api_key: apiKeyInput.trim() || undefined,
         model: activeModel,
@@ -209,6 +296,14 @@ export function ApiKeysModal({
     setFeedback(null);
     setDeleting(true);
     try {
+      if (isBrowserTab) {
+        clearBrowserGeminiKey();
+        syncBrowserLocal();
+        setApiKeyInput("");
+        setFeedback({ ok: true, text: "تم مسح مفتاح Gemini من متصفح هذا الجهاز نهائياً." });
+        onUpdated?.();
+        return;
+      }
       const updated = await api.deleteApiKey(activeTab);
       setStatus(updated);
       setApiKeyInput("");
@@ -260,36 +355,47 @@ export function ApiKeysModal({
         </div>
 
         {/* Security Assurance Banner */}
-        <div className="mb-4 flex items-start gap-2.5 rounded-2xl border border-emerald-200/80 bg-emerald-50/70 p-3 text-[11px] text-emerald-900">
-          <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
-          <div>
-            <span className="font-bold">تخزين مشفّر محلياً (Fernet AES + HMAC):</span> يُحفظ المفتاح
-            مشفّراً في قاعدة البيانات ولا يُعاد إرساله للمتصفح بصيغته الأصلية مطلقاً ولا يُخزَّن في
-            ذاكرة المتصفح (`localStorage`).
+        {isBrowserTab ? (
+          <div className="mb-4 flex items-start gap-2.5 rounded-2xl border border-teal-200/90 bg-[#ebfbf7]/80 p-3 text-[11px] text-[#0f5c4c]">
+            <Smartphone className="mt-0.5 h-4 w-4 shrink-0 text-[#158d75]" />
+            <div>
+              <span className="font-bold">اتصال مباشر من جهازك إلى Google (بدون قيود السيرفر):</span> يُحفظ
+              هذا المفتاح في متصفح جهازك الحالي فقط ولا يُرسل إلى الخادم؛ يتصل متصفحك بـ Gemini
+              المجاني مباشرة وبأقصى سرعة ثم يحفظ النص المستخرج في مكتبتك.
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="mb-4 flex items-start gap-2.5 rounded-2xl border border-emerald-200/80 bg-emerald-50/70 p-3 text-[11px] text-emerald-900">
+            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+            <div>
+              <span className="font-bold">تخزين مشفّر على الخادم (Fernet AES + HMAC):</span> يُحفظ
+              المفتاح مشفّراً في قاعدة البيانات ولا يُعاد إرساله للمتصفح بصيغته الأصلية مطلقاً.
+            </div>
+          </div>
+        )}
 
         {/* Provider Tabs */}
-        <div className="mb-4 grid grid-cols-3 gap-1.5 rounded-2xl bg-gray-100 p-1 sm:grid-cols-5">
+        <div className="mb-4 grid grid-cols-3 gap-1.5 rounded-2xl bg-gray-100 p-1 sm:grid-cols-6">
           {PROVIDERS.map((p) => {
-            const pStat = status?.providers[p.id];
+            const configured =
+              p.id === "gemini_browser" ? Boolean(browserKeySaved) : Boolean(status?.providers[p.id]?.configured);
             const active = activeTab === p.id;
             return (
               <button
                 key={p.id}
                 type="button"
                 onClick={() => switchTab(p.id)}
-                className={`flex flex-col items-center justify-center rounded-xl px-2 py-2 text-[11px] font-bold transition ${
+                className={`flex flex-col items-center justify-center rounded-xl px-1.5 py-2 text-[11px] font-bold transition ${
                   active ? "bg-white text-[#14171f] shadow-xs" : "text-gray-500 hover:text-gray-800"
                 }`}
               >
                 <span className="flex items-center gap-1">
                   <span
-                    className={`h-2 w-2 rounded-full ${
-                      pStat?.configured ? "bg-emerald-500" : "bg-gray-300"
+                    className={`h-2 w-2 shrink-0 rounded-full ${
+                      configured ? "bg-emerald-500" : "bg-gray-300"
                     }`}
                   />
-                  <span>{p.shortLabel}</span>
+                  <span className="truncate">{p.shortLabel}</span>
                 </span>
               </button>
             );
@@ -316,11 +422,15 @@ export function ApiKeysModal({
                       : "bg-gray-200 text-gray-600"
                   }`}
                 >
-                  {curProvider?.source === "saved"
-                    ? "محفوظ ومشفّر"
-                    : curProvider?.source === "env"
-                      ? "مفعّل من .env"
-                      : "غير مفعّل"}
+                  {isBrowserTab
+                    ? curProvider?.configured
+                      ? "محفوظ على جهازك"
+                      : "غير مفعّل"
+                    : curProvider?.source === "saved"
+                      ? "محفوظ ومشفّر"
+                      : curProvider?.source === "env"
+                        ? "مفعّل من .env"
+                        : "غير مفعّل"}
                 </span>
               </div>
 
@@ -393,6 +503,27 @@ export function ApiKeysModal({
                 </button>
               </div>
             </div>
+
+            {/* Browser-Direct Gemini Model Picker */}
+            {activeTab === "gemini_browser" && (
+              <div>
+                <label className="mb-1.5 flex items-center gap-1.5 text-xs font-bold text-gray-700">
+                  <Sparkles className="h-3.5 w-3.5 text-[#1cad90]" />
+                  <span>نموذج Gemini المباشر</span>
+                </label>
+                <select
+                  value={browserModel}
+                  onChange={(e) => setBrowserModel(e.target.value)}
+                  className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-xs font-semibold text-[#14171f] focus:border-[#23c2a2] focus:outline-none"
+                >
+                  {BROWSER_GEMINI_MODELS.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             {/* Mistral Model Picker */}
             {activeTab === "mistral_ocr" && (
@@ -508,8 +639,8 @@ export function ApiKeysModal({
                 disabled={saving}
                 className="btn-primary flex-1 !py-2.5 text-xs"
               >
-                {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Lock className="h-4 w-4" />}
-                <span>حفظ وتشفير بأمان</span>
+                {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : isBrowserTab ? <Smartphone className="h-4 w-4" /> : <Lock className="h-4 w-4" />}
+                <span>{isBrowserTab ? "حفظ وتفعيل على جهازك" : "حفظ وتشفير بأمان"}</span>
               </button>
 
               <button

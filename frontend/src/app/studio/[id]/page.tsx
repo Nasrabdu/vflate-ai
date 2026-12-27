@@ -30,7 +30,9 @@ import {
   Save,
   Search,
   Share2,
+  Smartphone,
   Sparkles,
+  Square,
   Target,
   Trash2,
   X,
@@ -68,7 +70,15 @@ import {
   formatTimeRemaining,
   pageImageUrl,
 } from "@/lib/api";
+import {
+  BROWSER_GEMINI_EVENT,
+  hydrateBrowserEngines,
+  isBrowserGeminiConfigured,
+  runBrowserGeminiDocumentOcr,
+  type BrowserOcrProgress,
+} from "@/lib/browserGemini";
 import type {
+  ApiProviderId,
   ColorMode,
   DocumentOut,
   EngineInfo,
@@ -139,9 +149,10 @@ function StudioInner({ id }: { id: string }) {
   const [ocrSheetOpen, setOcrSheetOpen] = useState(false);
   const [moreSheetOpen, setMoreSheetOpen] = useState(false);
   const [apiKeysOpen, setApiKeysOpen] = useState(false);
+  const [apiKeysInitialTab, setApiKeysInitialTab] = useState<ApiProviderId>("gemini_browser");
   const [jumpModalOpen, setJumpModalOpen] = useState(false);
   const [jumpInput, setJumpInput] = useState("");
-  const [ocrEnginePick, setOcrEnginePick] = useState<OcrEngineId>("mistral_ocr");
+  const [ocrEnginePick, setOcrEnginePick] = useState<OcrEngineId>("gemini_browser");
   const [ocrScope, setOcrScope] = useState<"selected" | "unrecognized" | "all">("unrecognized");
   const [rangeOpen, setRangeOpen] = useState(false);
   const [rangeFrom, setRangeFrom] = useState("1");
@@ -150,6 +161,8 @@ function StudioInner({ id }: { id: string }) {
   const [textOnly, setTextOnly] = useState(false);
   const [ocrBatchSize, setOcrBatchSize] = useState(3);
   const [ocrRunningReq, setOcrRunningReq] = useState(false);
+  const [browserOcr, setBrowserOcr] = useState<BrowserOcrProgress | null>(null);
+  const browserAbortRef = useRef<AbortController | null>(null);
   const [tokenModalOpen, setTokenModalOpen] = useState(false);
   const {
     usage: tokenUsage,
@@ -199,11 +212,12 @@ function StudioInner({ id }: { id: string }) {
     api
       .getEngines()
       .then((res) => {
-        setEngines(res.engines);
-        const avail = res.engines.find((e) => e.available);
+        const list = hydrateBrowserEngines(res.engines);
+        setEngines(list);
+        const avail = list.find((e) => e.available);
         if (avail) {
           setOcrEnginePick((prev) => {
-            const curAvail = res.engines.find((e) => e.id === prev)?.available;
+            const curAvail = list.find((e) => e.id === prev)?.available;
             return curAvail ? prev : avail.id;
           });
         }
@@ -214,6 +228,7 @@ function StudioInner({ id }: { id: string }) {
   useEffect(() => {
     fetchAll();
     refreshEngines();
+    window.addEventListener(BROWSER_GEMINI_EVENT, refreshEngines);
 
     // Live SSE progress updates while background worker enhances/OCRs pages!
     const es = new EventSource(eventsStreamUrl(id));
@@ -228,8 +243,28 @@ function StudioInner({ id }: { id: string }) {
         }).catch(() => {});
       } catch {}
     });
-    return () => es.close();
+    return () => {
+      es.close();
+      window.removeEventListener(BROWSER_GEMINI_EVENT, refreshEngines);
+    };
   }, [id, fetchAll, refreshEngines, refreshTokenUsage]);
+
+  // Warn before accidentally closing tab while direct browser OCR is running, and abort cleanly on unmount
+  useEffect(() => {
+    if (!browserOcr?.running) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [browserOcr?.running]);
+
+  useEffect(() => {
+    return () => {
+      browserAbortRef.current?.abort();
+    };
+  }, []);
 
   const loadDetail = useCallback(async (pid: string, silent = false) => {
     if (!silent) {
@@ -269,9 +304,9 @@ function StudioInner({ id }: { id: string }) {
     pages.some((p) => p.status === "pending" || p.status === "processing" || p.status === "ocr_pending" || p.status === "ocr") ||
     Boolean(doc && ACTIVE_DOC_STATES.includes(doc.status));
 
-  // Fast live polling (1.2s) while any page is queued/running so vFlat T-ring & viewer pills animate in real time
+  // Fast live polling (1.2s) while any server-side page is queued/running so vFlat T-ring & viewer pills animate in real time
   useEffect(() => {
-    if (!hasActivePages) return;
+    if (!hasActivePages || browserOcr?.running) return;
     const iv = setInterval(() => {
       Promise.all([api.getDocument(id), api.listPages(id)])
         .then(([d, list]) => {
@@ -371,18 +406,155 @@ function StudioInner({ id }: { id: string }) {
     showToast(action === "delete" ? `تم حذف ${ids.length} صفحة` : `تم تدوير ${ids.length} صفحة`);
   };
 
+  const openApiKeysFor = (tab: ApiProviderId = "gemini_browser") => {
+    setApiKeysInitialTab(tab);
+    setApiKeysOpen(true);
+  };
+
+  const stopBrowserGeminiOcr = useCallback(() => {
+    browserAbortRef.current?.abort();
+    browserAbortRef.current = null;
+    setBrowserOcr(null);
+    showToast("تم إيقاف الاستخراج المباشر (الصفحات المكتملة محفوظة بأمان)");
+    fetchAll();
+    if (openPageId) loadDetail(openPageId, true).catch(() => {});
+  }, [fetchAll, openPageId, loadDetail]);
+
+  const startBrowserGeminiOcr = useCallback(
+    async (targetIds: string[]) => {
+      if (targetIds.length === 0) {
+        showToast("لا توجد صفحات مطلوبة للاستخراج");
+        return;
+      }
+      if (!isBrowserGeminiConfigured()) {
+        setOcrSheetOpen(false);
+        openApiKeysFor("gemini_browser");
+        showToast("أضف مفتاح Gemini المجاني في تبويب «جهازك» أولاً");
+        return;
+      }
+
+      browserAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      browserAbortRef.current = ctrl;
+
+      const targetSet = new Set(targetIds);
+      setOcrSheetOpen(false);
+      setSelectedPageIds(new Set());
+      setSelectMode(false);
+      setPages((prev) =>
+        prev.map((p) => (targetSet.has(p.id) ? { ...p, status: "ocr_pending", error: null } : p))
+      );
+      if (openPageId && targetSet.has(openPageId)) {
+        setDetail((prev) => (prev && prev.id === openPageId ? { ...prev, status: "ocr_pending", error: null } : prev));
+      }
+      setBrowserOcr({
+        running: true,
+        total: targetIds.length,
+        completed: 0,
+        failed: 0,
+        activePageIds: [],
+        statusText: "جاري تجهيز الصور والاتصال بـ Gemini من جهازك...",
+      });
+
+      const savedSoFar = new Set<string>();
+
+      try {
+        const res = await runBrowserGeminiDocumentOcr({
+          docId: id,
+          pageIds: targetIds,
+          tokenSaver,
+          textOnly,
+          batchSize: ocrBatchSize,
+          signal: ctrl.signal,
+          onProgress: (prog) => {
+            setBrowserOcr(prog);
+            const actSet = new Set(prog.activePageIds);
+            setPages((prev) =>
+              prev.map((p) => {
+                if (savedSoFar.has(p.id) || !targetSet.has(p.id)) return p;
+                if (actSet.has(p.id)) return { ...p, status: "ocr", error: null };
+                return p;
+              })
+            );
+            if (openPageId && actSet.has(openPageId)) {
+              setDetail((prev) => (prev && prev.id === openPageId ? { ...prev, status: "ocr", error: null } : prev));
+            }
+          },
+          onBatchSaved: (updatedDoc, savedPageIds) => {
+            for (const sp of savedPageIds) savedSoFar.add(sp);
+            setDoc(updatedDoc);
+            refreshTokenUsage();
+            api
+              .listPages(id)
+              .then((list) => {
+                setPages((prev) => {
+                  const activeUi = new Map(
+                    prev
+                      .filter((p) => targetSet.has(p.id) && !savedSoFar.has(p.id) && (p.status === "ocr" || p.status === "ocr_pending"))
+                      .map((p) => [p.id, p.status])
+                  );
+                  return list.map((p) => {
+                    const uiSt = activeUi.get(p.id);
+                    return uiSt ? { ...p, status: uiSt } : p;
+                  });
+                });
+              })
+              .catch(() => {});
+            if (openPageId && savedPageIds.includes(openPageId)) {
+              loadDetail(openPageId, true).catch(() => {});
+            }
+          },
+        });
+
+        if (!ctrl.signal.aborted) {
+          setBrowserOcr(null);
+          browserAbortRef.current = null;
+          await fetchAll();
+          if (openPageId) loadDetail(openPageId, true).catch(() => {});
+          refreshTokenUsage();
+          if (res.failed > 0 && res.completed === 0) {
+            setErrMsg(res.lastError || "تعذّر استخراج النصوص عبر Gemini من جهازك");
+            showToast(res.lastError || "تعذّر استخراج النصوص عبر Gemini من جهازك");
+          } else if (res.failed > 0) {
+            showToast(`اكتمل استخراج ${res.completed} صفحة (تعذّر ${res.failed}: ${res.lastError || ""})`);
+          } else {
+            showToast(`تم استخراج ${res.completed} صفحة بنجاح عبر Gemini من جهازك!`);
+          }
+        }
+      } catch (e) {
+        if (!ctrl.signal.aborted) {
+          const msg = e instanceof Error ? e.message : "تعذّر الاستخراج المباشر";
+          setBrowserOcr(null);
+          browserAbortRef.current = null;
+          setErrMsg(msg);
+          showToast(msg);
+          fetchAll();
+          if (openPageId) loadDetail(openPageId, true).catch(() => {});
+        }
+      }
+    },
+    [id, tokenSaver, textOnly, ocrBatchSize, openPageId, fetchAll, loadDetail, refreshTokenUsage]
+  );
+
   const handleStartOcr = async () => {
     setErrMsg(null);
     if (ocrScope === "selected" && selectedPageIds.size === 0) {
       setErrMsg("يرجى تحديد صفحة واحدة على الأقل أو اختيار «تحديد الكل».");
       return;
     }
-    const targetIdSet =
+    const targetList =
       ocrScope === "selected"
-        ? new Set(selectedPageIds)
+        ? pages.filter((p) => selectedPageIds.has(p.id)).map((p) => p.id)
         : ocrScope === "unrecognized"
-          ? new Set(pages.filter((p) => !p.has_text).map((p) => p.id))
-          : new Set(pages.map((p) => p.id));
+          ? pages.filter((p) => !p.has_text).map((p) => p.id)
+          : pages.map((p) => p.id);
+
+    if (ocrEnginePick === "gemini_browser") {
+      await startBrowserGeminiOcr(targetList);
+      return;
+    }
+
+    const targetIdSet = new Set(targetList);
 
     setOcrRunningReq(true);
     try {
@@ -419,6 +591,10 @@ function StudioInner({ id }: { id: string }) {
       openOcrModal("selected");
       return;
     }
+    if (picked.id === "gemini_browser") {
+      await startBrowserGeminiOcr([pid]);
+      return;
+    }
     setQuickOcrBusy(true);
     try {
       setPages((prev) => prev.map((p) => (p.id === pid ? { ...p, status: "pending", error: null } : p)));
@@ -445,6 +621,10 @@ function StudioInner({ id }: { id: string }) {
 
   /** vFlat 'Cancel' button inside the floating work pill (video 00:11–00:24) */
   const handleCancelSinglePage = async (pid: string) => {
+    if (browserOcr?.running) {
+      stopBrowserGeminiOcr();
+      return;
+    }
     setCancellingPage(true);
     try {
       const updatedPage = await api.cancelPageOcr(pid);
@@ -740,8 +920,44 @@ function StudioInner({ id }: { id: string }) {
         </div>
         )}
 
+        {/* Direct Browser-Gemini Live Progress Banner */}
+        {browserOcr?.running && (
+          <div className="border-t border-teal-200 bg-[#ebfbf7] px-4 py-2">
+            <div className="mx-auto flex max-w-6xl items-center justify-between gap-2 text-[11px] font-bold text-[#0f5c4c]">
+              <span className="flex min-w-0 items-center gap-2">
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#158d75]" />
+                <Smartphone className="h-3.5 w-3.5 shrink-0 text-[#158d75]" />
+                <span className="truncate">
+                  {browserOcr.statusText} ({browserOcr.completed} / {browserOcr.total}) — أبقِ الصفحة مفتوحة
+                </span>
+              </span>
+              <div className="flex shrink-0 items-center gap-2">
+                <span className="tabular-nums">
+                  {Math.round(((browserOcr.completed + browserOcr.failed) / Math.max(1, browserOcr.total)) * 100)}%
+                </span>
+                <button
+                  type="button"
+                  onClick={stopBrowserGeminiOcr}
+                  className="inline-flex items-center gap-1 rounded-full bg-rose-600 px-2.5 py-0.5 text-[10px] font-bold text-white hover:bg-rose-700"
+                >
+                  <Square className="h-2.5 w-2.5 fill-current" />
+                  <span>إيقاف</span>
+                </button>
+              </div>
+            </div>
+            <div className="mx-auto mt-1.5 h-1.5 max-w-6xl overflow-hidden rounded-full bg-[#c9f3e8]">
+              <div
+                className="h-full rounded-full bg-[#1cad90] transition-all duration-300"
+                style={{
+                  width: `${Math.max(4, Math.round(((browserOcr.completed + browserOcr.failed) / Math.max(1, browserOcr.total)) * 100))}%`,
+                }}
+              />
+            </div>
+          </div>
+        )}
+
         {/* Thin live progress bar when enhancing / running OCR on pages */}
-        {doc && activeJob && (
+        {doc && activeJob && !browserOcr?.running && (
           <div className="border-t border-gray-100 bg-[#f6fefc] px-4 py-1.5">
             <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 text-[11px] font-semibold text-[#158d75]">
               <span className="flex items-center gap-1.5">
@@ -1729,7 +1945,9 @@ function StudioInner({ id }: { id: string }) {
                         }`}
                       >
                         <div className="flex items-center gap-2.5">
-                          {eng.kind === "cloud" ? (
+                          {eng.kind === "browser" ? (
+                            <Smartphone className="h-4.5 w-4.5 text-[#1cad90]" />
+                          ) : eng.kind === "cloud" ? (
                             <Cloud className="h-4.5 w-4.5 text-sky-500" />
                           ) : eng.id === "qari_hybrid" ? (
                             <Target className="h-4.5 w-4.5 text-[#1cad90]" />
@@ -1756,12 +1974,30 @@ function StudioInner({ id }: { id: string }) {
                 </div>
               </div>
 
-              {engines.find((e) => e.id === ocrEnginePick && e.kind === "cloud" && !e.available) && (
+              {engines.find((e) => e.id === ocrEnginePick && (e.kind === "cloud" || e.kind === "browser") && !e.available) && (
                 <div className="flex items-center justify-between gap-2 rounded-2xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
-                  <span>هذا المحرك السحابي يحتاج مفتاح API لتشغيله.</span>
+                  <span>
+                    {ocrEnginePick === "gemini_browser"
+                      ? "أضف مفتاح Gemini المجاني على جهازك ليبدأ الاستخراج المباشر بدون قيود السيرفر."
+                      : "هذا المحرك السحابي يحتاج مفتاح API لتشغيله."}
+                  </span>
                   <button
                     type="button"
-                    onClick={() => setApiKeysOpen(true)}
+                    onClick={() =>
+                      openApiKeysFor(
+                        ocrEnginePick === "gemini_browser"
+                          ? "gemini_browser"
+                          : ocrEnginePick === "mistral_ocr"
+                            ? "mistral_ocr"
+                            : ocrEnginePick === "openrouter"
+                              ? "openrouter"
+                              : ocrEnginePick === "google_vision"
+                                ? "google_vision"
+                                : ocrEnginePick === "azure_read"
+                                  ? "azure_read"
+                                  : "gemini"
+                      )
+                    }
                     className="shrink-0 rounded-full bg-[#23c2a2] px-3 py-1 font-bold text-white hover:bg-[#1aa88b]"
                   >
                     إضافة المفتاح
@@ -1769,7 +2005,7 @@ function StudioInner({ id }: { id: string }) {
                 </div>
               )}
 
-              {(ocrEnginePick === "gemini_hybrid" || ocrEnginePick === "openrouter") && (
+              {(ocrEnginePick === "gemini_browser" || ocrEnginePick === "gemini_hybrid" || ocrEnginePick === "openrouter") && (
                 <SmartOcrSaverPanel
                   tokenSaver={tokenSaver}
                   textOnly={textOnly}
@@ -1786,12 +2022,22 @@ function StudioInner({ id }: { id: string }) {
             <div className="mt-6 flex flex-col gap-2 sm:flex-row">
               <button
                 type="button"
-                disabled={ocrRunningReq}
+                disabled={ocrRunningReq || Boolean(browserOcr?.running)}
                 onClick={handleStartOcr}
                 className="btn-primary flex-1"
               >
-                {ocrRunningReq ? <Loader2 className="h-4 w-4 animate-spin" /> : <VflatOcrTextIcon className="h-5 w-5" />}
-                <span>بدء استخراج النصوص</span>
+                {ocrRunningReq || browserOcr?.running ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <VflatOcrTextIcon className="h-5 w-5" />
+                )}
+                <span>
+                  {browserOcr?.running
+                    ? "جاري الاستخراج من جهازك..."
+                    : ocrEnginePick === "gemini_browser"
+                      ? "بدء الاستخراج من جهازك (Gemini)"
+                      : "بدء استخراج النصوص"}
+                </span>
               </button>
               {recognizedCount > 0 && (
                 <Link href={`/studio/${id}/export`} className="btn-ghost justify-center">
@@ -1984,10 +2230,11 @@ function StudioInner({ id }: { id: string }) {
       {/* ---------- Secure API Keys Modal ---------- */}
       <ApiKeysModal
         open={apiKeysOpen}
+        initialTab={apiKeysInitialTab}
         onClose={() => setApiKeysOpen(false)}
         onUpdated={() => {
           refreshEngines();
-          showToast("تم حفظ وتحديث مفتاح API المشفّر بأمان");
+          showToast("تم حفظ وتحديث مفتاح API بنجاح");
         }}
       />
 

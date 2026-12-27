@@ -2,6 +2,7 @@ import type {
   ApiKeysStatus,
   ApiProviderId,
   AuthStatus,
+  BrowserOcrSubmitIn,
   DocumentOut,
   EnginesResponse,
   ExportOut,
@@ -102,6 +103,11 @@ export const api = {
     }
   ) =>
     req<DocumentOut>(`/api/v1/documents/${id}/run-ocr`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  submitBrowserOcrResults: (id: string, body: BrowserOcrSubmitIn) =>
+    req<DocumentOut>(`/api/v1/documents/${id}/browser-ocr-results`, {
       method: "POST",
       body: JSON.stringify(body),
     }),

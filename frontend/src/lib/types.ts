@@ -1,6 +1,7 @@
 export type OcrEngineId =
   | "surya"
   | "qari_hybrid"
+  | "gemini_browser"
   | "mistral_ocr"
   | "openrouter"
   | "google_vision"
@@ -63,7 +64,7 @@ export interface SystemOcrModeStatus {
 export interface EngineInfo {
   id: OcrEngineId;
   name: string;
-  kind: "local" | "cloud";
+  kind: "local" | "cloud" | "browser";
   available: boolean;
   via_remote?: boolean;
   description: string;
@@ -215,7 +216,31 @@ export interface TokenUsageSummary {
   recent: TokenUsageEntry[];
 }
 
-export type ApiProviderId = "mistral_ocr" | "openrouter" | "gemini" | "google_vision" | "azure_read";
+export type ApiProviderId = "gemini_browser" | "mistral_ocr" | "openrouter" | "gemini" | "google_vision" | "azure_read";
+
+export interface BrowserOcrLineIn {
+  text: string;
+  bbox?: [number, number, number, number] | null;
+  confidence?: number;
+}
+
+export interface BrowserOcrPageResultIn {
+  page_id: string;
+  lines: BrowserOcrLineIn[];
+  raw_text?: string | null;
+  model: string;
+  prompt_tokens: number;
+  output_tokens: number;
+  thoughts_tokens: number;
+  total_tokens: number;
+  elapsed_s: number;
+  skipped_blank?: boolean;
+}
+
+export interface BrowserOcrSubmitIn {
+  results: BrowserOcrPageResultIn[];
+  finalize?: boolean;
+}
 
 export interface ApiProviderStatus {
   configured: boolean;
